@@ -335,3 +335,67 @@ class TestConstraintHardeningRegressions:
         pred = torch.zeros((2, 1), dtype=torch.float64, requires_grad=True)
         loss = criterion(pred, torch.zeros_like(pred))
         assert loss.item() == pytest.approx(0.0, abs=1e-18)
+
+    @pytest.mark.parametrize(
+        "dtype", [torch.float16, torch.bfloat16, torch.float32, torch.float64]
+    )
+    def test_safe_pow_branchless_numerical_and_gradient_parity(self, dtype):
+        """Branchless _safe_pow matches torch.pow on non-overflow lanes and stays finite on overflow."""
+        from torch.overrides import TorchFunctionMode
+
+        from wavedl.utils.constraints import _safe_pow
+
+        class _RejectHostSyncMode(TorchFunctionMode):
+            def __torch_function__(self, func, types, args=(), kwargs=None):
+                name = getattr(func, "__name__", str(func))
+                if name in {"any", "all", "item", "__bool__", "nonzero"}:
+                    raise AssertionError(
+                        f"_safe_pow executed data-dependent host sync op: {name}"
+                    )
+                return func(*args, **(kwargs or {}))
+
+        # Zero-overflow parity: positive/negative/zero bases and integer/fractional exponents
+        b1 = torch.tensor([2.0, -3.0, 0.0, 1.5], dtype=dtype, requires_grad=True)
+        b1_ref = b1.detach().clone().requires_grad_(True)
+        e1 = torch.tensor([3.0, 3.0, 2.0, 2.0], dtype=dtype)
+        with _RejectHostSyncMode():
+            out1 = _safe_pow(b1, e1)
+        ref1 = torch.pow(b1_ref, e1)
+        torch.testing.assert_close(out1, ref1, rtol=1e-3, atol=1e-3)
+        out1.sum().backward()
+        ref1.sum().backward()
+        assert b1.grad is not None and ref1 is not None and b1_ref.grad is not None
+        torch.testing.assert_close(b1.grad, b1_ref.grad, rtol=1e-3, atol=1e-3)
+
+        # Differentiable exponent (zero-overflow) parity
+        b2 = torch.tensor([1.5, 2.0], dtype=dtype, requires_grad=True)
+        e2 = torch.tensor([1.25, -0.5], dtype=dtype, requires_grad=True)
+        b2_ref = b2.detach().clone().requires_grad_(True)
+        e2_ref = e2.detach().clone().requires_grad_(True)
+        with _RejectHostSyncMode():
+            out2 = _safe_pow(b2, e2)
+        ref2 = torch.pow(b2_ref, e2_ref)
+        torch.testing.assert_close(out2, ref2, rtol=1e-3, atol=1e-3)
+        out2.sum().backward()
+        ref2.sum().backward()
+        assert b2.grad is not None and e2.grad is not None
+        assert b2_ref.grad is not None and e2_ref.grad is not None
+        torch.testing.assert_close(b2.grad, b2_ref.grad, rtol=1e-3, atol=1e-3)
+        torch.testing.assert_close(e2.grad, e2_ref.grad, rtol=1e-3, atol=1e-3)
+
+        # Mixed overflow + non-overflow batch: finite outputs/grads, parity on normal lane
+        overflow_exp = 140.0 if dtype == torch.float64 else 20.0
+        b3 = torch.tensor([2.0, 10.0, -10.0], dtype=dtype, requires_grad=True)
+        e3 = torch.tensor([2.0, overflow_exp, overflow_exp + 1.0], dtype=dtype)
+        with _RejectHostSyncMode():
+            out3 = _safe_pow(b3, e3)
+        assert out3.dtype == dtype
+        assert torch.isfinite(out3).all()
+        assert out3[0].item() == pytest.approx(4.0, rel=1e-3)
+        assert out3[1].item() > 0.0
+        assert out3[2].item() < 0.0
+        out3.sum().backward()
+        assert b3.grad is not None and torch.isfinite(b3.grad).all()
+        assert b3.grad[0].item() == pytest.approx(4.0, rel=1e-3)
+        assert b3.grad[1].item() == pytest.approx(0.0, abs=1e-6)
+        assert b3.grad[2].item() == pytest.approx(0.0, abs=1e-6)

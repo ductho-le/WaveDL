@@ -1400,9 +1400,6 @@ class TestLeakageDetection:
         (race_dir / "fold_1" / "fold_results.json").write_text("{", encoding="utf-8")
         (race_dir / "fold_1" / "model.pth").write_bytes(b"partial")
         monkeypatch.setenv("WAVEDL_CV_FOLD", "2")
-        # fold_2 trains without crashing on fold_1's partial file during the fold loop,
-        # while post-loop scan only loads completed peers; delete partial before scan or verify
-        (race_dir / "fold_1" / "fold_results.json").unlink()
         partial = run_cross_validation(
             X=X,
             y=y_zero,
@@ -1418,6 +1415,8 @@ class TestLeakageDetection:
             seed=17,
         )
         assert partial["completed_folds"] == 1
+        assert (race_dir / "fold_2" / "fold_results.json").is_file()
+        assert not (race_dir / "cv_summary.json").exists()
         monkeypatch.delenv("WAVEDL_CV_FOLD", raising=False)
 
     def test_cv_worker_thread_preemption_and_relative_resume_path(
@@ -1656,3 +1655,443 @@ class TestLeakageDetection:
                     output_dir=str(preempt_dir),
                     seed=99,
                 )
+
+    def test_run_cross_validation_end_to_end_train_only_scaler_isolation(
+        self, tmp_path
+    ):
+        """End-to-end run_cross_validation fits each fold scaler strictly on train indices."""
+        from sklearn.model_selection import KFold
+
+        from wavedl.utils.checkpoint_io import load_scaler
+        from wavedl.utils.cross_validation import run_cross_validation
+
+        rng = np.random.default_rng(101)
+        n_samples = 12
+        X = rng.standard_normal((n_samples, 16)).astype(np.float32)
+        y = np.column_stack(
+            [
+                10.0 + rng.normal(0.0, 0.5, size=n_samples),
+                -5.0 + rng.normal(0.0, 0.25, size=n_samples),
+            ]
+        ).astype(np.float64)
+
+        splits = list(KFold(n_splits=3, shuffle=True, random_state=42).split(X))
+        fold1_train_idx, fold1_val_idx = splits[0]
+        # Inject extreme outliers solely into fold 1's validation split
+        y[fold1_val_idx] = 1e6
+
+        run_cross_validation(
+            X=X,
+            y=y,
+            model_name="tcn_small",
+            in_shape=(16,),
+            out_size=2,
+            folds=3,
+            epochs=1,
+            batch_size=4,
+            patience=3,
+            workers=0,
+            output_dir=str(tmp_path),
+            seed=42,
+        )
+
+        # Verify fold 1's scaler completely excludes the 1e6 validation outliers
+        scaler_1, _ = load_scaler(tmp_path / "fold_1")
+        assert int(scaler_1.n_samples_seen_) == len(fold1_train_idx)
+        assert np.all(np.abs(scaler_1.mean_) < 100.0)
+        assert np.all(scaler_1.scale_ < 100.0)
+        assert float(np.mean(y[:, 0])) > 1e5  # Full dataset mean is dominated by outliers
+
+        # Verify every fold's persisted scaler matches its exact train split moments
+        for fold_idx, (tr_idx, _va_idx) in enumerate(splits, start=1):
+            sc, _ = load_scaler(tmp_path / f"fold_{fold_idx}")
+            assert int(sc.n_samples_seen_) == len(tr_idx)
+            np.testing.assert_allclose(
+                sc.mean_, y[tr_idx].mean(axis=0), rtol=1e-6, atol=1e-6
+            )
+            np.testing.assert_allclose(
+                sc.scale_, y[tr_idx].std(axis=0), rtol=1e-6, atol=1e-6
+            )
+
+    def test_wavedl_cv_fold_fresh_skips_stale_peer_until_recomputed(
+        self, tmp_path, monkeypatch
+    ):
+        """WAVEDL_CV_FOLD + fresh=True skips mismatched stale peer folds instead of crashing."""
+        from wavedl.utils.cross_validation import run_cross_validation
+
+        rng = np.random.default_rng(41)
+        X = rng.standard_normal((8, 16)).astype(np.float32)
+        y = rng.uniform(1.0, 5.0, size=(8, 1)).astype(np.float32)
+        cv_dir = tmp_path / "fresh_peer"
+
+        # Prior run completes both folds with seed=41, epochs=1
+        run_cross_validation(
+            X=X,
+            y=y,
+            model_name="tcn_small",
+            in_shape=(16,),
+            out_size=1,
+            folds=2,
+            epochs=1,
+            batch_size=4,
+            patience=3,
+            workers=0,
+            output_dir=str(cv_dir),
+            seed=41,
+        )
+        assert (cv_dir / "fold_1" / "fold_results.json").is_file()
+        assert (cv_dir / "fold_2" / "fold_results.json").is_file()
+
+        # New config (seed=42, epochs=2): fold 1 runs with fresh=True while fold 2 is still stale
+        monkeypatch.setenv("WAVEDL_CV_FOLD", "1")
+        partial = run_cross_validation(
+            X=X,
+            y=y,
+            model_name="tcn_small",
+            in_shape=(16,),
+            out_size=1,
+            folds=2,
+            epochs=2,
+            batch_size=4,
+            patience=3,
+            workers=0,
+            output_dir=str(cv_dir),
+            seed=42,
+            fresh=True,
+        )
+        assert partial["completed_folds"] == 1
+        assert [r["fold"] for r in partial["fold_results"]] == [1]
+
+        # Without fresh=True, the mismatched peer fold must still raise ValueError
+        with pytest.raises(ValueError, match="does not match"):
+            run_cross_validation(
+                X=X,
+                y=y,
+                model_name="tcn_small",
+                in_shape=(16,),
+                out_size=1,
+                folds=2,
+                epochs=2,
+                batch_size=4,
+                patience=3,
+                workers=0,
+                output_dir=str(cv_dir),
+                seed=42,
+                fresh=False,
+            )
+
+        # Once fold 2 also runs with fresh=True and the new config, aggregation completes cleanly
+        monkeypatch.setenv("WAVEDL_CV_FOLD", "2")
+        full = run_cross_validation(
+            X=X,
+            y=y,
+            model_name="tcn_small",
+            in_shape=(16,),
+            out_size=1,
+            folds=2,
+            epochs=2,
+            batch_size=4,
+            patience=3,
+            workers=0,
+            output_dir=str(cv_dir),
+            seed=42,
+            fresh=True,
+        )
+        monkeypatch.delenv("WAVEDL_CV_FOLD", raising=False)
+        assert full["folds"] == 2
+        assert full["config"]["epochs"] == 2
+        assert len(full["fold_results"]) == 2
+        assert (cv_dir / "cv_summary.json").is_file()
+
+    def test_cv_run_fingerprint_rejects_hyperparameter_and_onecycle_epoch_changes(
+        self, tmp_path, monkeypatch
+    ):
+        """run_fingerprint rejects epochs/weight_decay/precision/scheduler changes including OneCycleLR resume."""
+        import wavedl.utils.cross_validation as cv_mod
+
+        rng = np.random.default_rng(43)
+        X = rng.standard_normal((8, 16)).astype(np.float32)
+        y = rng.uniform(1.0, 5.0, size=(8, 1)).astype(np.float32)
+
+        # 1. OneCycleLR resume interrupted after epoch 1 of 2 must reject epochs=4 cleanly
+        onecycle_dir = tmp_path / "onecycle_fp"
+        orig_train_fold = cv_mod.train_fold
+
+        def _preempt_after_epoch_1(*args, **kwargs):
+            flag = [False]
+            base_crit = kwargs["criterion"]
+            steps = [0]
+            steps_per_ep = len(kwargs["train_loader"])
+
+            class _PreemptAfterEp1Criterion(torch.nn.Module):
+                def forward(
+                    self, pred: torch.Tensor, target: torch.Tensor
+                ) -> torch.Tensor:
+                    if pred.requires_grad:
+                        steps[0] += 1
+                        if steps[0] == steps_per_ep:
+                            flag[0] = True
+                    return base_crit(pred, target)
+
+            kwargs["criterion"] = _PreemptAfterEp1Criterion()
+            kwargs["preempt_flag"] = flag
+            return orig_train_fold(*args, **kwargs)
+
+        monkeypatch.setattr(cv_mod, "train_fold", _preempt_after_epoch_1)
+        interrupted = cv_mod.run_cross_validation(
+            X=X,
+            y=y,
+            model_name="tcn_small",
+            in_shape=(16,),
+            out_size=1,
+            folds=2,
+            epochs=2,
+            batch_size=4,
+            patience=5,
+            scheduler_name="onecycle",
+            workers=0,
+            output_dir=str(onecycle_dir),
+            seed=43,
+        )
+        assert interrupted.get("_interrupted") is True
+        assert interrupted.get("epochs_trained") == 1
+        assert (onecycle_dir / "fold_1" / "resume_state.pt").is_file()
+
+        monkeypatch.setattr(cv_mod, "train_fold", orig_train_fold)
+        with pytest.raises(ValueError, match="does not match"):
+            cv_mod.run_cross_validation(
+                X=X,
+                y=y,
+                model_name="tcn_small",
+                in_shape=(16,),
+                out_size=1,
+                folds=2,
+                epochs=4,
+                batch_size=4,
+                patience=5,
+                scheduler_name="onecycle",
+                workers=0,
+                output_dir=str(onecycle_dir),
+                seed=43,
+            )
+
+        # Resuming with matching epochs=2 finishes cleanly without OneCycleLR step overflow
+        resumed = cv_mod.run_cross_validation(
+            X=X,
+            y=y,
+            model_name="tcn_small",
+            in_shape=(16,),
+            out_size=1,
+            folds=2,
+            epochs=2,
+            batch_size=4,
+            patience=5,
+            scheduler_name="onecycle",
+            workers=0,
+            output_dir=str(onecycle_dir),
+            seed=43,
+        )
+        assert resumed["folds"] == 2
+
+        # 2. Completed fold fingerprint rejects epochs / weight_decay / precision / scheduler/opt changes
+        base_dir = tmp_path / "hp_fp"
+        base_kwargs: dict[str, object] = {
+            "X": X,
+            "y": y,
+            "model_name": "tcn_small",
+            "in_shape": (16,),
+            "out_size": 1,
+            "folds": 2,
+            "epochs": 1,
+            "batch_size": 4,
+            "patience": 3,
+            "weight_decay": 1e-4,
+            "grad_clip": 1.0,
+            "precision": "no",
+            "betas": (0.9, 0.999),
+            "scheduler_patience": 10,
+            "min_lr": 1e-6,
+            "workers": 0,
+            "output_dir": str(base_dir),
+            "seed": 43,
+        }
+        cv_mod.run_cross_validation(**base_kwargs)
+
+        for override in (
+            {"epochs": 2},
+            {"weight_decay": 1e-2},
+            {"precision": "bf16"},
+            {"patience": 5},
+            {"grad_clip": 0.5},
+            {"betas": (0.85, 0.99)},
+            {"scheduler_patience": 5},
+            {"min_lr": 1e-5},
+        ):
+            with pytest.raises(ValueError, match="does not match"):
+                cv_mod.run_cross_validation(**{**base_kwargs, **override})
+
+    @pytest.mark.parametrize("precision", ["no", "bf16"])
+    @pytest.mark.parametrize("grad_clip", [1.0, 0.0])
+    def test_train_fold_non_gradscaler_skips_nonfinite_gradients(
+        self, precision, grad_clip
+    ):
+        """Non-GradScaler path (no/bf16) skips optimizer & OneCycleLR step on non-finite grads."""
+        import logging
+
+        from sklearn.preprocessing import StandardScaler
+        from torch.utils.data import DataLoader
+
+        from wavedl.models import build_model
+        from wavedl.utils.cross_validation import CVDataset, train_fold
+
+        rng = np.random.default_rng(53)
+        X = rng.standard_normal((8, 16)).astype(np.float32)
+        y = rng.uniform(1.0, 5.0, size=(8, 1)).astype(np.float32)
+        sc = StandardScaler().fit(y)
+        ds = CVDataset(X, sc.transform(y).astype(np.float32), expected_spatial_ndim=1)
+        dl = DataLoader(ds, batch_size=4, shuffle=False)
+
+        torch.manual_seed(53)
+        model = build_model("tcn_small", in_shape=(16,), out_size=1)
+        opt = torch.optim.AdamW(model.parameters(), lr=1e-3)
+        sch = torch.optim.lr_scheduler.OneCycleLR(
+            opt, max_lr=1e-3, epochs=2, steps_per_epoch=len(dl)
+        )
+
+        # Inject +inf gradient on the very first backward pass only (finite loss, non-finite grad)
+        first_param = next(p for p in model.parameters() if p.requires_grad)
+        seen = [0]
+
+        def _inject_inf_once(grad: torch.Tensor) -> torch.Tensor:
+            seen[0] += 1
+            if seen[0] == 1:
+                return torch.full_like(grad, float("inf"))
+            return grad
+
+        handle = first_param.register_hook(_inject_inf_once)
+        try:
+            res = train_fold(
+                fold=0,
+                model=model,
+                train_loader=dl,
+                val_loader=dl,
+                criterion=torch.nn.MSELoss(),
+                optimizer=opt,
+                scheduler=sch,
+                device=torch.device("cpu"),
+                epochs=2,
+                patience=10,
+                grad_clip=grad_clip,
+                scaler=sc,
+                logger=logging.getLogger("test_nonfinite_grad"),
+                precision=precision,
+            )
+        finally:
+            handle.remove()
+
+        assert seen[0] == 4  # 2 epochs * 2 batches
+        assert np.isfinite(res["best_val_loss"])
+        assert all(torch.isfinite(p).all() for p in model.parameters())
+        # OneCycleLR starts at last_epoch=0; 4 batches - 1 skipped = 3 steps -> last_epoch == 3
+        assert sch.last_epoch == 3
+
+    def test_train_fold_mid_epoch_preemption_reports_last_saved_epoch(
+        self, tmp_path, caplog
+    ):
+        """Mid-epoch SIGUSR1 logs and returns last_saved_epoch matching resume_state.pt."""
+        import logging
+
+        from sklearn.preprocessing import StandardScaler
+        from torch.utils.data import DataLoader
+
+        from wavedl.models import build_model
+        from wavedl.utils.cross_validation import CVDataset, train_fold
+
+        rng = np.random.default_rng(61)
+        X = rng.standard_normal((8, 16)).astype(np.float32)
+        y = rng.uniform(1.0, 5.0, size=(8, 1)).astype(np.float32)
+        sc = StandardScaler().fit(y)
+        ds = CVDataset(X, sc.transform(y).astype(np.float32), expected_spatial_ndim=1)
+        dl = DataLoader(ds, batch_size=4, shuffle=False)
+
+        resume_file = str(tmp_path / "resume_state.pt")
+        preempt_flag = [False]
+        base_loss = torch.nn.MSELoss()
+        train_batches = [0]
+
+        class _PreemptOnEpoch8Batch1(torch.nn.Module):
+            def forward(self, pred: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
+                if pred.requires_grad:
+                    train_batches[0] += 1
+                    # 2 batches/epoch -> batch 15 is epoch 8 (index 7), batch 1;
+                    # resume_state.pt was last saved at epoch 5.
+                    if train_batches[0] == 15:
+                        preempt_flag[0] = True
+                return base_loss(pred, target)
+
+        torch.manual_seed(61)
+        model = build_model("tcn_small", in_shape=(16,), out_size=1)
+        opt = torch.optim.AdamW(model.parameters(), lr=1e-3)
+        sch = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=10)
+        logger = logging.getLogger("test_last_saved_epoch")
+
+        with caplog.at_level(logging.INFO, logger=logger.name):
+            res_mid_train = train_fold(
+                fold=0,
+                model=model,
+                train_loader=dl,
+                val_loader=dl,
+                criterion=_PreemptOnEpoch8Batch1(),
+                optimizer=opt,
+                scheduler=sch,
+                device=torch.device("cpu"),
+                epochs=10,
+                patience=20,
+                grad_clip=1.0,
+                scaler=sc,
+                logger=logger,
+                resume_path=resume_file,
+                preempt_flag=preempt_flag,
+            )
+
+        saved_ckpt = torch.load(resume_file, map_location="cpu", weights_only=True)
+        assert saved_ckpt["next_epoch"] == 5
+        assert res_mid_train["_interrupted"] is True
+        assert res_mid_train["epochs_trained"] == 5
+        assert "epoch-5 resume_state.pt" in caplog.text
+
+        # Resuming from epoch-5 checkpoint and preempting mid-val of epoch 7 still reports 5
+        preempt_val_flag = [False]
+        val_batches = [0]
+
+        class _PreemptOnValEpoch7(torch.nn.Module):
+            def forward(self, pred: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
+                if not pred.requires_grad:
+                    val_batches[0] += 1
+                    # Epoch 6 has 2 val batches, epoch 7 batch 1 is val_batches == 3
+                    if val_batches[0] == 3:
+                        preempt_val_flag[0] = True
+                return base_loss(pred, target)
+
+        model2 = build_model("tcn_small", in_shape=(16,), out_size=1)
+        opt2 = torch.optim.AdamW(model2.parameters(), lr=1e-3)
+        sch2 = torch.optim.lr_scheduler.CosineAnnealingLR(opt2, T_max=10)
+        res_mid_val = train_fold(
+            fold=0,
+            model=model2,
+            train_loader=dl,
+            val_loader=dl,
+            criterion=_PreemptOnValEpoch7(),
+            optimizer=opt2,
+            scheduler=sch2,
+            device=torch.device("cpu"),
+            epochs=10,
+            patience=20,
+            grad_clip=1.0,
+            scaler=sc,
+            logger=logger,
+            resume_path=resume_file,
+            preempt_flag=preempt_val_flag,
+        )
+        assert res_mid_val["_interrupted"] is True
+        assert res_mid_val["epochs_trained"] == 5

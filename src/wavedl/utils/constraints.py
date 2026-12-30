@@ -106,11 +106,11 @@ def _safe_pow(base: torch.Tensor, exp: torch.Tensor) -> torch.Tensor:
     )
 
     max_log = _safe_pow_max_log(safe_base.dtype)
-    abs_base = safe_base.abs()
-    nonzero_abs = _safe_positive_floor(abs_base, for_denom=True)
-    log_prod = exp_t * torch.log(nonzero_abs)
-    overflow = (abs_base > 0) & (log_prod > max_log)
-    if overflow.any():
+    with torch.no_grad():
+        abs_base = safe_base.abs()
+        nonzero_abs = _safe_positive_floor(abs_base, for_denom=True)
+        log_prod = exp_t * torch.log(nonzero_abs)
+        overflow = (abs_base > 0) & (log_prod > max_log)
         sign = torch.where(
             needs_positive,
             torch.ones_like(safe_base),
@@ -120,19 +120,16 @@ def _safe_pow(base: torch.Tensor, exp: torch.Tensor) -> torch.Tensor:
                 -torch.ones_like(safe_base),
             ),
         )
-        clamped_log = torch.clamp(log_prod, min=-max_log, max=max_log)
         parity = torch.where(
             needs_positive | (torch.remainder(exp_t, 2.0) == 0.0),
             torch.ones_like(safe_base),
             sign,
         )
-        safe_result = parity * torch.exp(clamped_log)
-        # Mask overflowing lanes out of torch.pow so backward never hits inf*0=NaN.
-        normal_base = torch.where(overflow, torch.ones_like(safe_base), safe_base)
-        normal_exp = torch.where(overflow, torch.ones_like(exp_t), exp_t)
-        return torch.where(overflow, safe_result, torch.pow(normal_base, normal_exp))
-
-    return torch.pow(safe_base, exp_t)
+        safe_result = parity * math.exp(max_log)
+    # Mask overflowing lanes out of torch.pow so backward never hits inf*0=NaN.
+    normal_base = torch.where(overflow, torch.ones_like(safe_base), safe_base)
+    normal_exp = torch.where(overflow, torch.ones_like(exp_t), exp_t)
+    return torch.where(overflow, safe_result, torch.pow(normal_base, normal_exp))
 
 
 def _reduce_sample_axes(x: torch.Tensor) -> tuple[int, ...]:

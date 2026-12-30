@@ -80,7 +80,7 @@ def _atomic_csv_write(df: pd.DataFrame, path: str | Path) -> None:
 def _can_install_usr1() -> bool:
     """Return True when SIGUSR1 exists and we are on the interpreter main thread."""
     return (
-        hasattr(signal, "SIGUSR1")
+        getattr(signal, "SIGUSR1", None) is not None
         and threading.current_thread() is threading.main_thread()
     )
 
@@ -486,16 +486,24 @@ def train_fold(
             f"(best_val_loss={best_val_loss:.5f}, patience={patience_ctr}/{patience})"
         )
 
+    last_saved_epoch = start_epoch
+
     preempted = preempt_flag if preempt_flag is not None else [False]
     prev_usr1 = None
-    if preempt_flag is None and _can_install_usr1():
+    usr1_sig: int | None = (
+        getattr(signal, "SIGUSR1", None)
+        if preempt_flag is None and _can_install_usr1()
+        else None
+    )
+    if usr1_sig is not None:
 
         def _on_usr1(_signum, _frame):
             preempted[0] = True
 
-        prev_usr1 = signal.signal(signal.SIGUSR1, _on_usr1)
+        prev_usr1 = signal.signal(usr1_sig, _on_usr1)
 
     def _save_resume(next_ep: int) -> None:
+        nonlocal last_saved_epoch
         if not resume_path:
             return
         resume_dir = os.path.dirname(resume_path)
@@ -537,6 +545,7 @@ def train_fold(
             },
             resume_path,
         )
+        last_saved_epoch = next_ep
 
     try:
         if preempted[0]:
@@ -560,12 +569,12 @@ def train_fold(
                 if preempted[0] and resume_path and os.path.exists(resume_path):
                     logger.info(
                         f"    ⏸️  Fold {fold + 1} interrupted mid-epoch {epoch + 1} on SIGUSR1; "
-                        f"preserving clean epoch-{epoch} resume_state.pt."
+                        f"preserving clean epoch-{last_saved_epoch} resume_state.pt."
                     )
                     return {
                         "fold": fold + 1,
                         "_interrupted": True,
-                        "epochs_trained": epoch,
+                        "epochs_trained": last_saved_epoch,
                     }
                 if channels_last and x.ndim == 4:
                     x = x.to(
@@ -604,9 +613,35 @@ def train_fold(
                 else:
                     loss.backward()
                     if grad_clip > 0:
-                        torch.nn.utils.clip_grad_norm_(model.parameters(), grad_clip)
-                    optimizer.step()
-                    step_skipped = False
+                        grad_norm = torch.nn.utils.clip_grad_norm_(
+                            model.parameters(), grad_clip
+                        )
+                        grads_finite = bool(torch.isfinite(grad_norm).item())
+                    else:
+                        grads = [
+                            p.grad for p in model.parameters() if p.grad is not None
+                        ]
+                        grads_finite = (
+                            bool(
+                                torch.stack(
+                                    [torch.isfinite(g).all().to(device) for g in grads]
+                                )
+                                .all()
+                                .item()
+                            )
+                            if grads
+                            else True
+                        )
+                    if grads_finite:
+                        optimizer.step()
+                        step_skipped = False
+                    else:
+                        optimizer.zero_grad(set_to_none=True)
+                        step_skipped = True
+                        logger.warning(
+                            f"    ⚠️  Fold {fold + 1} Epoch {epoch + 1}: "
+                            "Skipping optimizer step due to non-finite gradients."
+                        )
 
                 # Per-batch LR scheduling (OneCycleLR)
                 if step_per_batch and not step_skipped:
@@ -633,12 +668,12 @@ def train_fold(
                     if preempted[0] and resume_path and os.path.exists(resume_path):
                         logger.info(
                             f"    ⏸️  Fold {fold + 1} interrupted mid-val epoch {epoch + 1} on SIGUSR1; "
-                            f"preserving clean epoch-{epoch} resume_state.pt."
+                            f"preserving clean epoch-{last_saved_epoch} resume_state.pt."
                         )
                         return {
                             "fold": fold + 1,
                             "_interrupted": True,
-                            "epochs_trained": epoch,
+                            "epochs_trained": last_saved_epoch,
                         }
                     if channels_last and x.ndim == 4:
                         x = x.to(
@@ -742,8 +777,8 @@ def train_fold(
             ):
                 _save_resume(epoch + 1)
     finally:
-        if prev_usr1 is not None:
-            signal.signal(signal.SIGUSR1, prev_usr1)
+        if prev_usr1 is not None and usr1_sig is not None:
+            signal.signal(usr1_sig, prev_usr1)
 
     # Restore best model and compute final metrics via single streaming pass
     if best_state:
@@ -1076,6 +1111,21 @@ def run_cross_validation(
                 f"WAVEDL_CV_FOLD must be in 1..{folds}, got {target_fold}."
             )
 
+    sched_key = scheduler_name.lower().replace("-", "_")
+    effective_scheduler_factor = (
+        (0.95 if sched_key == "exponential" else 0.5)
+        if scheduler_factor is None
+        else float(scheduler_factor)
+    )
+    effective_milestones = (
+        [int(m) for m in milestones]
+        if milestones is not None
+        else (
+            sorted({max(1, int(epochs * fraction)) for fraction in (0.3, 0.6, 0.9)})
+            if sched_key == "multistep"
+            else None
+        )
+    )
     run_fingerprint = _json_safe(
         {
             "model_name": model_name,
@@ -1091,8 +1141,23 @@ def run_cross_validation(
             "loss_name": loss_name,
             "loss_weights": list(loss_weights) if loss_weights is not None else None,
             "huber_delta": float(huber_delta),
+            "pretrained": bool(pretrained),
+            "epochs": int(epochs),
+            "patience": int(patience),
+            "grad_clip": float(grad_clip),
+            "precision": str(precision),
+            "weight_decay": float(weight_decay),
             "optimizer_name": optimizer_name,
+            "betas": [float(b) for b in betas],
+            "momentum": float(momentum),
+            "nesterov": bool(nesterov),
             "scheduler_name": scheduler_name,
+            "scheduler_patience": int(scheduler_patience),
+            "scheduler_factor": float(effective_scheduler_factor),
+            "min_lr": float(min_lr),
+            "step_size": int(step_size),
+            "milestones": effective_milestones,
+            "warmup_epochs": int(warmup_epochs),
             "lr": float(lr),
             "batch_size": int(batch_size),
         }
@@ -1112,12 +1177,15 @@ def run_cross_validation(
 
     preempt_flag = [False]
     prev_cv_usr1 = None
-    if _can_install_usr1():
+    cv_usr1_sig: int | None = (
+        getattr(signal, "SIGUSR1", None) if _can_install_usr1() else None
+    )
+    if cv_usr1_sig is not None:
 
         def _on_cv_usr1(_signum, _frame):
             preempt_flag[0] = True
 
-        prev_cv_usr1 = signal.signal(signal.SIGUSR1, _on_cv_usr1)
+        prev_cv_usr1 = signal.signal(cv_usr1_sig, _on_cv_usr1)
 
     try:
         for fold, (train_idx, val_idx) in enumerate(splits):
@@ -1319,22 +1387,17 @@ def run_cross_validation(
                     momentum=momentum,
                     nesterov=nesterov,
                 )
-                effective_factor = (
-                    (0.95 if scheduler_name == "exponential" else 0.5)
-                    if scheduler_factor is None
-                    else scheduler_factor
-                )
                 scheduler = get_scheduler(
                     scheduler_name,
                     optimizer,
                     epochs=epochs,
                     steps_per_epoch=(
-                        len(train_loader) if scheduler_name == "onecycle" else None
+                        len(train_loader) if sched_key == "onecycle" else None
                     ),
                     patience=scheduler_patience,
-                    factor=effective_factor,
+                    factor=effective_scheduler_factor,
                     min_lr=min_lr,
-                    gamma=effective_factor,
+                    gamma=effective_scheduler_factor,
                     step_size=step_size,
                     milestones=milestones,
                     warmup_epochs=warmup_epochs,
@@ -1429,8 +1492,8 @@ def run_cross_validation(
                 elif device.type == "mps":
                     torch.mps.empty_cache()
     finally:
-        if prev_cv_usr1 is not None:
-            signal.signal(signal.SIGUSR1, prev_cv_usr1)
+        if prev_cv_usr1 is not None and cv_usr1_sig is not None:
+            signal.signal(cv_usr1_sig, prev_cv_usr1)
 
     # In parallel single-fold mode (WAVEDL_CV_FOLD), reload any peer folds finished concurrently
     if target_fold is not None:
@@ -1440,9 +1503,27 @@ def run_cross_validation(
             res_p = os.path.join(f_dir, "fold_results.json")
             ckpt_p = os.path.join(f_dir, "model.pth")
             if os.path.exists(res_p) and os.path.exists(ckpt_p):
-                with open(res_p, encoding="utf-8") as f:
-                    peer = json.load(f)
-                if peer.get("_run_fingerprint") != run_fingerprint:
+                try:
+                    with open(res_p, encoding="utf-8") as f:
+                        peer = json.load(f)
+                except (OSError, json.JSONDecodeError) as exc:
+                    if (f_idx + 1) == target_fold:
+                        raise
+                    logger.warning(
+                        f"⚠️  Skipping unreadable peer fold '{res_p}' "
+                        f"(concurrent write or incomplete file): {exc}"
+                    )
+                    continue
+                if (
+                    not isinstance(peer, dict)
+                    or peer.get("_run_fingerprint") != run_fingerprint
+                ):
+                    if fresh and (f_idx + 1) != target_fold:
+                        logger.info(
+                            f"⏳ Skipping stale peer fold '{res_p}' under --fresh "
+                            "(awaiting updated peer result)."
+                        )
+                        continue
                     raise ValueError(
                         f"Peer fold '{res_p}' does not match the current CV "
                         "configuration/split. Pass --fresh or use a separate output_dir."

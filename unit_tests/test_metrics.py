@@ -486,3 +486,35 @@ class TestEdgeCases:
             assert len(fig2.axes[0].get_yticks()) <= 9
         finally:
             plt.close(fig2)
+
+    def test_plot_qq_handles_small_si_scale_without_false_zero_variance(self):
+        """plot_qq must not trigger the zero-variance fallback on valid 1e-15-scale errors."""
+        import matplotlib.pyplot as plt
+
+        from wavedl.utils.metrics import plot_qq
+
+        y_true = np.array(
+            [1e-15, 2e-15, 3e-15, 4e-15, 5e-15], dtype=np.float64
+        ).reshape(-1, 1)
+        y_pred = y_true + np.array(
+            [-2e-16, 1e-16, -5e-17, 2.5e-16, -1e-16], dtype=np.float64
+        ).reshape(-1, 1)
+
+        fig = plot_qq(y_true, y_pred, param_names=["TinySI"])
+        try:
+            ax = fig.axes[0]
+            assert "zero variance" not in ax.get_title().lower()
+            assert not any("Zero variance" in t.get_text() for t in ax.texts)
+            assert "R^2" in ax.get_title()
+            assert len(ax.lines) >= 2
+        finally:
+            plt.close(fig)
+
+        # Genuinely constant tiny errors must still report zero variance
+        fig_const = plot_qq(y_true, y_true + 1e-15, param_names=["ConstTiny"])
+        try:
+            ax_const = fig_const.axes[0]
+            assert "zero variance" in ax_const.get_title().lower()
+            assert any("Zero variance" in t.get_text() for t in ax_const.texts)
+        finally:
+            plt.close(fig_const)

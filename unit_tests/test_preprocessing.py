@@ -1002,6 +1002,12 @@ def test_launcher_honors_nested_training_precision_no(tmp_path, monkeypatch):
     monkeypatch.setattr(launcher, "detect_gpus", lambda: 1)
     monkeypatch.setattr(sys, "argv", ["wavedl-train", "--config", str(cfg)])
     assert launcher.main() == 0
+    prec_idx = captured["cmd"].index("--precision")
+    assert captured["cmd"][prec_idx + 1] == "no"
+
+    captured.clear()
+    monkeypatch.setattr(launcher, "detect_gpus", lambda: 2)
+    assert launcher.main() == 0
     assert "--mixed_precision=no" in captured["cmd"]
     prec_idx = captured["cmd"].index("--precision")
     assert captured["cmd"][prec_idx + 1] == "no"
@@ -1758,3 +1764,21 @@ def test_shard_manifest_scaler_fitting_sorts_indices_and_num_workers(tmp_path):
     assert sum(len(xb) for xb, _ in batches) == len(train_dl.dataset)
     train_dl.dataset.close()
     val_dl.dataset.close()
+
+
+def test_manifest_targets_materialize_handles_max_samples_zero(tmp_path):
+    """ManifestTargets.materialize() returns an empty typed array when max_samples=0."""
+    from wavedl.utils.preprocessing import ManifestTargets
+
+    path, _, _ = make_field_manifest(tmp_path, channels=2)
+    inputs, targets = load_test_data(str(path), lazy_targets=True, max_samples=0)
+    try:
+        assert isinstance(targets, ManifestTargets)
+        assert len(inputs) == 0
+        assert len(targets) == 0
+        arr = targets.materialize()
+        assert arr.shape == (0, *targets.source.target_shape)
+        assert arr.dtype == targets.dtype
+    finally:
+        inputs.close()
+        targets.close()

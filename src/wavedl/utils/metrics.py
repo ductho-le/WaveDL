@@ -1107,7 +1107,9 @@ def plot_qq(
         # Standardize errors for QQ plot
         err = errors[:, i]
         std_err = float(np.std(err))
-        scale_tol = 1e-12 * max(1.0, float(np.max(np.abs(err))))
+        scale_tol = max(
+            float(np.finfo(np.float64).tiny), 1e-12 * float(np.max(np.abs(err)))
+        )
 
         # Guard against zero variance (constant errors) using scale-relative tol
         if std_err <= scale_tol:

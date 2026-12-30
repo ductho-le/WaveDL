@@ -581,9 +581,10 @@ class ManifestTargets:
         """Load all targets into memory with native precision preserved."""
         from .data import _as_finite_target_array
 
-        return _as_finite_target_array(
-            np.concatenate(list(self.source.target_batches()), axis=0), "Targets"
-        )
+        batches = list(self.source.target_batches())
+        if not batches:
+            return np.empty((0, *self.source.target_shape), dtype=self.dtype)
+        return _as_finite_target_array(np.concatenate(batches, axis=0), "Targets")
 
 
 def _resolve_array_channel_layout(
