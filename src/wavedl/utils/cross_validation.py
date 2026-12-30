@@ -562,7 +562,11 @@ def train_fold(
                         f"    ⏸️  Fold {fold + 1} interrupted mid-epoch {epoch + 1} on SIGUSR1; "
                         f"preserving clean epoch-{epoch} resume_state.pt."
                     )
-                    return {"fold": fold + 1, "_interrupted": True, "epochs_trained": epoch}
+                    return {
+                        "fold": fold + 1,
+                        "_interrupted": True,
+                        "epochs_trained": epoch,
+                    }
                 if channels_last and x.ndim == 4:
                     x = x.to(
                         device,
@@ -631,7 +635,11 @@ def train_fold(
                             f"    ⏸️  Fold {fold + 1} interrupted mid-val epoch {epoch + 1} on SIGUSR1; "
                             f"preserving clean epoch-{epoch} resume_state.pt."
                         )
-                        return {"fold": fold + 1, "_interrupted": True, "epochs_trained": epoch}
+                        return {
+                            "fold": fold + 1,
+                            "_interrupted": True,
+                            "epochs_trained": epoch,
+                        }
                     if channels_last and x.ndim == 4:
                         x = x.to(
                             device,
@@ -729,7 +737,9 @@ def train_fold(
                     "epochs_trained": epoch + 1,
                 }
 
-            if resume_path and ((epoch + 1) % 5 == 0 or (time.perf_counter() - t_ep) >= 10.0):
+            if resume_path and (
+                (epoch + 1) % 5 == 0 or (time.perf_counter() - t_ep) >= 10.0
+            ):
                 _save_resume(epoch + 1)
     finally:
         if prev_usr1 is not None:
