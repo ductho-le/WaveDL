@@ -273,8 +273,9 @@ def calc_pearson(y_true: np.ndarray, y_pred: np.ndarray) -> float:
         # noise on constant large-offset fields (e.g. 0.1 * 1e9) yielding bogus corr.
         std_true = float(np.std(true_channel))
         std_pred = float(np.std(pred_channel))
-        tol_true = 1e-14 * max(1.0, abs(float(np.mean(true_channel))))
-        tol_pred = 1e-14 * max(1.0, abs(float(np.mean(pred_channel))))
+        tiny = float(np.finfo(np.float64).tiny)
+        tol_true = max(tiny, 1e-14 * abs(float(np.mean(true_channel))))
+        tol_pred = max(tiny, 1e-14 * abs(float(np.mean(pred_channel))))
 
         # Pearson is degenerate for < 3 samples (any 2 points are perfectly
         # collinear → a spurious ±1.0), so report 0.0 instead of a misleading 1.0.
@@ -305,7 +306,10 @@ def calc_per_target_r2(y_true: np.ndarray, y_pred: np.ndarray) -> np.ndarray:
     for i in range(y_true.shape[1]):
         true_channel = np.asarray(y_true[:, i], dtype=np.float64)
         pred_channel = np.asarray(y_pred[:, i], dtype=np.float64)
-        tol_true = 1e-14 * max(1.0, abs(float(np.mean(true_channel))))
+        tol_true = max(
+            float(np.finfo(np.float64).tiny),
+            1e-14 * abs(float(np.mean(true_channel))),
+        )
         if float(np.std(true_channel)) <= tol_true:
             r2 = 1.0 if np.array_equal(true_channel, pred_channel) else 0.0
         else:
@@ -435,24 +439,24 @@ class StreamingFieldMetrics:
         if self.count < 2:
             nan = np.full(self.channels, np.nan)
             return nan, nan.copy()
-        # Scale-aware variance floor prevents float64 centered-moment rounding
-        # noise on constant large-offset fields (e.g. 0.1 * 1e9) from exploding R².
-        var_tol_true = (
-            np.square(1e-14 * np.maximum(1.0, np.abs(self.mean_true))) * self.count
-        )
-        var_tol_pred = (
-            np.square(1e-14 * np.maximum(1.0, np.abs(self.mean_pred))) * self.count
-        )
+        # Scale-aware std floor prevents float64 centered-moment rounding noise
+        # on constant large-offset fields (e.g. 0.1 * 1e9) from exploding R²,
+        # while preserving non-constant small SI quantities (e.g. 1e-15).
+        tiny = float(np.finfo(np.float64).tiny)
+        std_true = np.sqrt(np.maximum(self.centered_true / self.count, 0.0))
+        std_pred = np.sqrt(np.maximum(self.centered_pred / self.count, 0.0))
+        tol_true = np.maximum(tiny, 1e-14 * np.abs(self.mean_true))
+        tol_pred = np.maximum(tiny, 1e-14 * np.abs(self.mean_pred))
         # Match sklearn's finite convention for constant target channels:
         # perfect predictions score 1; any nonzero residual scores 0.
         r2_values = np.where(self.sum_squared_error == 0.0, 1.0, 0.0)
-        variable = self.centered_true > var_tol_true
+        variable = (self.centered_true > 0.0) & (std_true > tol_true)
         r2_values[variable] = 1.0 - (
             self.sum_squared_error[variable] / self.centered_true[variable]
         )
         if self.count < 3:
             return r2_values, np.zeros(self.channels, dtype=np.float64)
-        valid_corr = variable & (self.centered_pred > var_tol_pred)
+        valid_corr = variable & (self.centered_pred > 0.0) & (std_pred > tol_pred)
         correlation_denominator = np.sqrt(self.centered_true) * np.sqrt(
             self.centered_pred
         )
@@ -559,8 +563,8 @@ def _create_subplot_grid(
         cols,
         figsize=(FIGURE_WIDTH_INCH, subplot_size * rows * height_ratio),
     )
-    axes = np.array(axes).flatten() if num_params > 1 else [axes]
-    return fig, axes
+    axes_arr: np.ndarray = np.asarray(axes, dtype=object).reshape(-1)
+    return fig, axes_arr
 
 
 def _add_unified_legend(
@@ -623,7 +627,9 @@ def plot_scientific_scatter(
     for i in range(valid_true.shape[1]):
         tc = np.asarray(valid_true[:, i], dtype=np.float64)
         pc = np.asarray(valid_pred[:, i], dtype=np.float64)
-        if float(np.std(tc)) <= 1e-14 * max(1.0, abs(float(np.mean(tc)))):
+        if float(np.std(tc)) <= max(
+            float(np.finfo(np.float64).tiny), 1e-14 * abs(float(np.mean(tc)))
+        ):
             full_r2_list.append(1.0 if np.array_equal(tc, pc) else 0.0)
         else:
             full_r2_list.append(r2_score(tc, pc))
@@ -899,7 +905,7 @@ def create_training_curves(
         ax.set_yticklabels(labels)
         ax.minorticks_off()
 
-    def set_loss_ticks(ax: plt.Axes, data: list[float]) -> None:
+    def set_loss_ticks(ax: plt.Axes, data: list[float], max_ticks: int = 8) -> None:
         """Set ticks at powers of 10 that cover the data range."""
         valid_data = [v for v in data if v is not None and np.isfinite(v) and v > 0]
         if not valid_data:
@@ -908,24 +914,36 @@ def create_training_curves(
         # Get decade range that covers data (floor for min to include lowest data)
         log_min = int(np.floor(np.log10(vmin)))
         log_max = int(np.ceil(np.log10(vmax)))
-        # Generate ticks at each power of 10
-        ticks = [10.0**i for i in range(log_min, log_max + 1)]
+        span = log_max - log_min
+        if span + 1 > max_ticks:
+            step = max(1, int(np.ceil(span / max(1, max_ticks - 1))))
+            exponents = list(range(log_min, log_max + 1, step))
+            if exponents[-1] != log_max:
+                exponents.append(log_max)
+        else:
+            exponents = list(range(log_min, log_max + 1))
+        # Generate ticks at selected powers of 10
+        ticks = [10.0**i for i in exponents]
         ax.set_yticks(ticks)
         # Format labels as 10^n
-        labels = [f"$10^{{{i}}}$" for i in range(log_min, log_max + 1)]
+        labels = [f"$10^{{{i}}}$" for i in exponents]
         ax.set_yticklabels(labels)
         ax.minorticks_off()
 
     ax1.set_xlabel("Epoch")
     ax1.set_ylabel("Loss")
-    ax1.set_yscale("log")  # Log scale for loss
     ax1.grid(True)
 
-    # Collect all loss values and set clean power of 10 ticks
+    # Collect all loss values and use log scale only when positive values exist
     all_loss_values = []
     for metric in metrics:
         all_loss_values.extend([h.get(metric, np.nan) for h in history])
-    set_loss_ticks(ax1, all_loss_values)
+    has_positive_loss = any(
+        v is not None and np.isfinite(v) and v > 0 for v in all_loss_values
+    )
+    if has_positive_loss:
+        ax1.set_yscale("log")  # Log scale for loss
+        set_loss_ticks(ax1, all_loss_values)
 
     # Check if learning rate data exists
     has_lr = show_lr and any("lr" in h for h in history)
@@ -943,8 +961,12 @@ def create_training_curves(
             label="Learning Rate",
         )
         ax2.set_ylabel("Learning Rate")
-        ax2.set_yscale("log")  # Log scale for LR
-        set_lr_ticks(ax2, lr_values, n_ticks=4)
+        has_positive_lr = any(
+            v is not None and np.isfinite(v) and v > 0 for v in lr_values
+        )
+        if has_positive_lr:
+            ax2.set_yscale("log")  # Log scale for LR
+            set_lr_ticks(ax2, lr_values, n_ticks=4)
         # Ensure right spine (axis line) is visible
         ax2.spines["right"].set_visible(True)
         lines.append(line_lr)
@@ -1566,7 +1588,7 @@ def plot_error_boxplot(
     except TypeError:
         bp = ax.boxplot(
             box_data,
-            labels=param_names,
+            labels=param_names,  # type: ignore[call-arg]
             patch_artist=True,
             showfliers=True,
             flierprops={"marker": "o", "markersize": 3, "alpha": 0.5},

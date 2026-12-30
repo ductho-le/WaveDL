@@ -169,13 +169,20 @@ def get_scheduler(
             if max_lr is not None
             else [pg["lr"] for pg in optimizer.param_groups]
         )
+        onecycle_kwargs = dict(kwargs)
+        if "cycle_momentum" not in onecycle_kwargs:
+            has_betas = any("betas" in pg for pg in optimizer.param_groups)
+            if not has_betas and all(
+                pg.get("momentum", 0.0) == 0.0 for pg in optimizer.param_groups
+            ):
+                onecycle_kwargs["cycle_momentum"] = False
         return OneCycleLR(
             optimizer,
             max_lr=effective_max_lr,
             epochs=epochs,
             steps_per_epoch=steps_per_epoch,
             pct_start=pct_start,
-            **kwargs,
+            **onecycle_kwargs,
         )
 
     elif name_lower == "step":

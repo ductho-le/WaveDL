@@ -19,12 +19,18 @@ Use this as:
 Author: Ductho Le (ductho.le@outlook.com)
 """
 
+from numbers import Integral
 from typing import Any
 
 import torch
 import torch.nn as nn
 
-from wavedl.models.base import BaseModel, SpatialShape, compute_num_groups
+from wavedl.models.base import (
+    BaseModel,
+    SpatialShape,
+    compute_num_groups,
+    validate_dropout_rate,
+)
 from wavedl.models.registry import register_model
 
 
@@ -100,20 +106,18 @@ class CNN(BaseModel):
         dropout_rate: float = 0.1,
         **kwargs,
     ):
-        super().__init__(in_shape, out_size)
+        super().__init__(in_shape, out_size, in_channels=kwargs.get("in_channels"))
 
         if (
             isinstance(base_channels, bool)
-            or not isinstance(base_channels, int)
+            or not isinstance(base_channels, (int, Integral))
             or base_channels <= 0
         ):
             raise ValueError(
                 f"base_channels must be a positive integer, got {base_channels!r}"
             )
-        if not (0.0 <= dropout_rate < 1.0):
-            raise ValueError(
-                f"dropout_rate must be in [0.0, 1.0), got {dropout_rate!r}"
-            )
+        base_channels = int(base_channels)
+        dropout_rate = validate_dropout_rate(dropout_rate)
 
         self.base_channels = base_channels
         self.dropout_rate = dropout_rate

@@ -72,8 +72,18 @@ def _safe_exp(t: torch.Tensor) -> torch.Tensor:
     return torch.exp(torch.clamp(t, max=max_val))
 
 
+def _safe_pow_max_log(dtype: torch.dtype) -> float:
+    """Return a dtype-safe log-magnitude cap so squared penalties and grads stay finite."""
+    if dtype == torch.float64:
+        return 300.0
+    if dtype == torch.float16:
+        return 4.0
+    # float32 / bfloat16: exp(34)**2 = 3.4e29 and d/dx stays finite even near eps=1e-6
+    return 34.0
+
+
 def _safe_pow(base: torch.Tensor, exp: torch.Tensor) -> torch.Tensor:
-    """Domain-safe, branchless power with finite forward and backward values."""
+    """Domain-safe, overflow-bounded, branchless power with finite forward and backward."""
     base_t, exp_t = torch.broadcast_tensors(torch.as_tensor(base), torch.as_tensor(exp))
     if not base_t.is_floating_point():
         base_t = base_t.float()
@@ -94,6 +104,34 @@ def _safe_pow(base: torch.Tensor, exp: torch.Tensor) -> torch.Tensor:
         _safe_positive_floor(base_t, for_denom=True),
         torch.where(needs_nonzero, _safe_nonzero_denom(base_t), base_t),
     )
+
+    max_log = _safe_pow_max_log(safe_base.dtype)
+    abs_base = safe_base.abs()
+    nonzero_abs = _safe_positive_floor(abs_base, for_denom=True)
+    log_prod = exp_t * torch.log(nonzero_abs)
+    overflow = (abs_base > 0) & (log_prod > max_log)
+    if overflow.any():
+        sign = torch.where(
+            needs_positive,
+            torch.ones_like(safe_base),
+            torch.where(
+                safe_base >= 0,
+                torch.ones_like(safe_base),
+                -torch.ones_like(safe_base),
+            ),
+        )
+        clamped_log = torch.clamp(log_prod, min=-max_log, max=max_log)
+        parity = torch.where(
+            needs_positive | (torch.remainder(exp_t, 2.0) == 0.0),
+            torch.ones_like(safe_base),
+            sign,
+        )
+        safe_result = parity * torch.exp(clamped_log)
+        # Mask overflowing lanes out of torch.pow so backward never hits inf*0=NaN.
+        normal_base = torch.where(overflow, torch.ones_like(safe_base), safe_base)
+        normal_exp = torch.where(overflow, torch.ones_like(exp_t), exp_t)
+        return torch.where(overflow, safe_result, torch.pow(normal_base, normal_exp))
+
     return torch.pow(safe_base, exp_t)
 
 
@@ -213,7 +251,12 @@ class ExpressionConstraint(nn.Module):
         node_count = 0
 
         def _check_node(
-            node: ast.AST, depth: int, *, in_subscript_slice: bool = False
+            node: ast.AST,
+            depth: int,
+            *,
+            in_subscript_slice: bool = False,
+            in_call_func: bool = False,
+            in_subscript_value: bool = False,
         ) -> None:
             nonlocal node_count
             node_count += 1
@@ -233,6 +276,18 @@ class ExpressionConstraint(nn.Module):
                 raise ValueError(
                     f"Unsupported expression syntax '{type(node).__name__}' in constraint."
                 )
+            if (
+                isinstance(node, ast.Name)
+                and not in_call_func
+                and not in_subscript_value
+            ):
+                name = node.id
+                is_output_var = name.startswith("y") and name[1:].isdigit()
+                if not is_output_var and name not in INPUT_AGGREGATES:
+                    raise ValueError(
+                        f"Unknown variable '{name}'. "
+                        f"Use y0, y1, ... for outputs or {list(INPUT_AGGREGATES.keys())} for inputs."
+                    )
             if isinstance(node, ast.Tuple) and not in_subscript_slice:
                 raise ValueError(
                     "Tuple literals are only supported as multi-dimensional indices in x[i, j]."
@@ -298,6 +353,10 @@ class ExpressionConstraint(nn.Module):
                         raise ValueError(
                             f"Function 'clamp' expects 1 to 3 positional arguments, got {len(node.args)}."
                         )
+                    if len(node.args) == 1 and not seen_kw:
+                        raise ValueError(
+                            "Function 'clamp' requires at least one of 'min' or 'max'."
+                        )
                     if (len(node.args) >= 2 and "min" in seen_kw) or (
                         len(node.args) >= 3 and "max" in seen_kw
                     ):
@@ -313,6 +372,10 @@ class ExpressionConstraint(nn.Module):
                     depth + 1,
                     in_subscript_slice=(
                         isinstance(node, ast.Subscript) and child is node.slice
+                    ),
+                    in_call_func=(isinstance(node, ast.Call) and child is node.func),
+                    in_subscript_value=(
+                        isinstance(node, ast.Subscript) and child is node.value
                     ),
                 )
 
@@ -448,7 +511,8 @@ class ExpressionConstraint(nn.Module):
                 )
 
             # Extract the value at the specified indices (for entire batch)
-            value = inputs_for_indexing[(slice(None), *indices)]
+            index_tuple: tuple[slice | int, ...] = (slice(None), *indices)
+            value = inputs_for_indexing[index_tuple]
 
             if pred.ndim > 2:
                 value = value.reshape(value.shape[0], *([1] * (pred.ndim - 2)))
@@ -477,7 +541,12 @@ class ExpressionConstraint(nn.Module):
             return [parse_index(slice_node)]
         elif isinstance(slice_node, ast.Tuple):
             # Multiple indices: x[0,5] or x[0,5,10]
-            return [parse_index(elt) for elt in slice_node.elts]
+            indices = [parse_index(elt) for elt in slice_node.elts]
+            if not indices:
+                raise ValueError(
+                    "Subscript index cannot be empty. Use x[0], x[0,5], or x[0,5,10]."
+                )
+            return indices
         else:
             raise ValueError(
                 f"Unsupported subscript type: {type(slice_node).__name__}. "
@@ -615,6 +684,10 @@ class PhysicsConstrainedLoss(nn.Module):
         >>> loss = criterion(pred, target, inputs)
     """
 
+    output_mean: torch.Tensor | None
+    output_mean_residual: torch.Tensor | None
+    output_std: torch.Tensor | None
+
     def __init__(
         self,
         base_loss: nn.Module,
@@ -637,7 +710,8 @@ class PhysicsConstrainedLoss(nn.Module):
         self.constraints = nn.ModuleList(constraints or [])
         self.weights = [0.1] if weights is None else list(weights)
         if not self.weights or any(
-            not math.isfinite(weight) or weight < 0 for weight in self.weights
+            isinstance(weight, bool) or not math.isfinite(weight) or weight < 0
+            for weight in self.weights
         ):
             raise ValueError(
                 "Constraint weights must be finite, non-negative, and non-empty."
@@ -645,27 +719,45 @@ class PhysicsConstrainedLoss(nn.Module):
         if (output_mean is None) != (output_std is None):
             raise ValueError("Provide both output_mean and output_std together.")
 
-        # Store scaler as buffers (moves to correct device automatically)
+        # Store scaler as buffers (moves to correct device automatically).
+        # Also keep CPU float64 copies outside registered buffers so float64
+        # predictions keep full precision without breaking MPS (.to("mps")).
+        self._output_mean_f64: torch.Tensor | None = None
+        self._output_std_f64: torch.Tensor | None = None
         if output_mean is not None:
             mean64 = torch.as_tensor(
                 output_mean, dtype=torch.float64, device="cpu"
             ).detach()
+            std64 = torch.as_tensor(
+                output_std, dtype=torch.float64, device="cpu"
+            ).detach()
+            if mean64.numel() == 0 or not torch.isfinite(mean64).all():
+                raise ValueError("output_mean must contain finite real values.")
+            if (
+                std64.numel() == 0
+                or not torch.isfinite(std64).all()
+                or not (std64 > 0).all()
+            ):
+                raise ValueError(
+                    "output_std must contain strictly positive finite real values."
+                )
+            if mean64.shape != std64.shape:
+                raise ValueError(
+                    f"output_mean shape {tuple(mean64.shape)} must match "
+                    f"output_std shape {tuple(std64.shape)}."
+                )
             mean32 = mean64.float()
             # Retain the rounding residual before moving to devices (including
             # MPS) that do not support float64. Add the residual to the small
             # standardized contribution before adding the large physical mean.
+            self._output_mean_f64 = mean64
+            self._output_std_f64 = std64
             self.register_buffer("output_mean", mean32)
             self.register_buffer("output_mean_residual", (mean64 - mean32).float())
+            self.register_buffer("output_std", std64.float())
         else:
             self.register_buffer("output_mean", None)
             self.register_buffer("output_mean_residual", None)
-
-        if output_std is not None:
-            self.register_buffer(
-                "output_std",
-                torch.as_tensor(output_std, dtype=torch.float32, device="cpu").detach(),
-            )
-        else:
             self.register_buffer("output_std", None)
 
     def _denormalize(self, pred: torch.Tensor) -> torch.Tensor:
@@ -673,8 +765,31 @@ class PhysicsConstrainedLoss(nn.Module):
         work_pred = (
             pred.float() if pred.dtype in (torch.float16, torch.bfloat16) else pred
         )
-        if self.output_mean is None or self.output_std is None:
+        if (
+            self.output_mean is None
+            or self.output_std is None
+            or self.output_mean_residual is None
+        ):
             return work_pred
+        if (
+            work_pred.dtype == torch.float64
+            and self._output_mean_f64 is not None
+            and self._output_std_f64 is not None
+        ):
+            output_mean = self._output_mean_f64.to(
+                device=work_pred.device, dtype=torch.float64
+            )
+            output_std = self._output_std_f64.to(
+                device=work_pred.device, dtype=torch.float64
+            )
+            if work_pred.ndim > 2 and output_mean.ndim == 1:
+                shape = (1, -1, *([1] * (work_pred.ndim - 2)))
+                output_mean = output_mean.reshape(shape)
+                output_std = output_std.reshape(shape)
+            elif output_mean.ndim == work_pred.ndim - 1:
+                output_mean = output_mean.unsqueeze(0)
+                output_std = output_std.unsqueeze(0)
+            return work_pred * output_std + output_mean
         output_mean = self.output_mean.to(
             device=work_pred.device, dtype=work_pred.dtype
         )

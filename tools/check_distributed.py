@@ -13,7 +13,7 @@ import sys
 from pathlib import Path
 
 import numpy as np
-from accelerate import Accelerator
+from accelerate import Accelerator, InitProcessGroupKwargs
 
 from wavedl.utils import wait_for_everyone
 
@@ -56,7 +56,11 @@ def main():
     args = parser.parse_args()
     if "RANK" not in os.environ:
         return launch_local(args.work_dir)
-    accelerator = Accelerator(cpu=True)
+    has_mpi_env = any(
+        os.environ.get(var) for var in ("OMPI_COMM_WORLD_SIZE", "PMI_SIZE", "PMIX_RANK")
+    )
+    pg_kwargs = [] if has_mpi_env else [InitProcessGroupKwargs(backend="gloo")]
+    accelerator = Accelerator(cpu=True, kwargs_handlers=pg_kwargs)
     if accelerator.num_processes < 2:
         raise RuntimeError("Launch with torchrun and at least two processes")
     if accelerator.is_main_process:

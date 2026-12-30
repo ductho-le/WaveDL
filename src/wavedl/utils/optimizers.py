@@ -210,7 +210,7 @@ def get_optimizer_with_param_groups(
                             f"{mod_prefix.lower()}.{entry_lower}"
                         )
 
-        norm_types = (
+        norm_types: tuple[type[torch.nn.Module], ...] = (
             torch.nn.modules.batchnorm._NormBase,
             torch.nn.GroupNorm,
             torch.nn.LayerNorm,

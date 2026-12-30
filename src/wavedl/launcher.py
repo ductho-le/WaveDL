@@ -38,6 +38,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 from pathlib import Path
 
 
@@ -489,13 +490,19 @@ def main() -> int:
             proc = subprocess.Popen(cmd)
             sigterm_received = False
 
-            def _terminate_child_gracefully(initial_signal: int) -> None:
+            def _terminate_child_gracefully(
+                initial_signal: int | None, *, send_initial: bool = True
+            ) -> None:
                 if proc.poll() is not None:
                     return
-                try:
-                    proc.send_signal(initial_signal)
-                except OSError:
-                    return
+                if send_initial and initial_signal is not None:
+                    try:
+                        proc.send_signal(initial_signal)
+                    except (OSError, ValueError):
+                        try:
+                            proc.terminate()
+                        except OSError:
+                            return
                 try:
                     proc.wait(timeout=30.0)
                     return
@@ -518,16 +525,32 @@ def main() -> int:
                 poll_fn = getattr(proc, "poll", None)
                 return callable(poll_fn) and poll_fn() is None
 
-            def _forward_sigterm(signum, _frame):
+            def _forward_stop_signal(signum, _frame):
                 nonlocal sigterm_received
                 sigterm_received = True
+                if hasattr(signal, "SIGBREAK") and signum == signal.SIGBREAK:
+                    # On Windows, CTRL_BREAK_EVENT is already delivered to the entire
+                    # process group (including child train.py). Raise KeyboardInterrupt
+                    # so the graceful wait path gives train.py up to 30s to save an
+                    # emergency checkpoint instead of immediately calling terminate().
+                    raise KeyboardInterrupt("Received SIGBREAK")
                 if _proc_running():
                     try:
                         proc.terminate()
                     except OSError:
                         pass
 
-            prev_sigterm = signal.signal(signal.SIGTERM, _forward_sigterm)
+            in_main_thread = threading.current_thread() is threading.main_thread()
+            prev_sigterm = (
+                signal.signal(signal.SIGTERM, _forward_stop_signal)
+                if in_main_thread
+                else None
+            )
+            prev_sigbreak = (
+                signal.signal(signal.SIGBREAK, _forward_stop_signal)
+                if in_main_thread and hasattr(signal, "SIGBREAK")
+                else None
+            )
             try:
                 exit_code = proc.wait()
                 if sigterm_received and exit_code == 0:
@@ -536,12 +559,18 @@ def main() -> int:
                 print(
                     "\n\n⚠️  Training interrupted by user — waiting for checkpoint save..."
                 )
-                _terminate_child_gracefully(signal.SIGINT)
-                exit_code = 130
+                # Interactive Ctrl-C / Windows CTRL_BREAK_EVENT already delivers
+                # the stop signal to the process group; wait gracefully instead
+                # of sending a duplicate signal or immediately terminating.
+                _terminate_child_gracefully(None, send_initial=False)
+                exit_code = 143 if sigterm_received else 130
             finally:
                 if _proc_running():
                     _terminate_child_gracefully(signal.SIGTERM)
-                signal.signal(signal.SIGTERM, prev_sigterm)
+                if prev_sigterm is not None:
+                    signal.signal(signal.SIGTERM, prev_sigterm)
+                if prev_sigbreak is not None and hasattr(signal, "SIGBREAK"):
+                    signal.signal(signal.SIGBREAK, prev_sigbreak)
     except KeyboardInterrupt:
         print("\n\n⚠️  Training interrupted by user")
         exit_code = 130

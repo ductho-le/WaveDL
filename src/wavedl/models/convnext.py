@@ -23,6 +23,7 @@ Author: Ductho Le (ductho.le@outlook.com)
 """
 
 import copy
+from numbers import Integral
 from typing import Any, ClassVar
 
 import torch
@@ -162,36 +163,52 @@ class ConvNeXtBase(BaseModel):
         drop_path_rate: float | None = None,
         **kwargs,
     ):
-        super().__init__(in_shape, out_size)
+        super().__init__(in_shape, out_size, in_channels=kwargs.get("in_channels"))
 
         dropout_rate = validate_dropout_rate(dropout_rate)
         if drop_path_rate is not None:
             drop_path_rate = validate_drop_path_rate(drop_path_rate)
 
-        self.dim = len(self.in_shape)
-        self.depths = list(depths)
-        self.dims = list(dims)
-        self.dropout_rate = dropout_rate
-        # Stochastic-depth rate, decoupled from head dropout (matches the
-        # ConvNeXtV2/UniRepLKNet siblings). Falls back to the previous coupled
-        # behavior (dropout_rate * 0.5) when not specified, to preserve defaults.
-        self.drop_path_rate = drop_path_rate
+        if isinstance(depths, (str, bytes)) or isinstance(dims, (str, bytes)):
+            raise ValueError(
+                f"depths ({depths!r}) and dims ({dims!r}) must be non-empty integer lists of equal length with positive values."
+            )
+        try:
+            depths_list = list(depths)
+            dims_list = list(dims)
+        except TypeError as exc:
+            raise ValueError(
+                f"depths ({depths!r}) and dims ({dims!r}) must be non-empty integer lists of equal length with positive values."
+            ) from exc
 
         # Validate stage config and minimum spatial size:
         # stem stride-4 × (len(depths)-1) stride-2 downsamplers
         if (
-            not depths
-            or len(depths) != len(dims)
+            not depths_list
+            or len(depths_list) != len(dims_list)
             or any(
-                isinstance(d, bool) or not isinstance(d, int) or d <= 0 for d in depths
+                isinstance(d, bool) or not isinstance(d, Integral) or d <= 0
+                for d in depths_list
             )
             or any(
-                isinstance(c, bool) or not isinstance(c, int) or c <= 0 for c in dims
+                isinstance(c, bool) or not isinstance(c, Integral) or c <= 0
+                for c in dims_list
             )
         ):
             raise ValueError(
                 f"depths ({depths!r}) and dims ({dims!r}) must be non-empty integer lists of equal length with positive values."
             )
+        depths = [int(d) for d in depths_list]
+        dims = [int(c) for c in dims_list]
+
+        self.dim = len(self.in_shape)
+        self.depths = depths
+        self.dims = dims
+        self.dropout_rate = dropout_rate
+        # Stochastic-depth rate, decoupled from head dropout (matches the
+        # ConvNeXtV2/UniRepLKNet siblings). Falls back to the previous coupled
+        # behavior (dropout_rate * 0.5) when not specified, to preserve defaults.
+        self.drop_path_rate = drop_path_rate
         min_size = 4 * (2 ** (len(depths) - 1))
         for i, s in enumerate(self.in_shape):
             if s < min_size:
@@ -213,10 +230,15 @@ class ConvNeXtBase(BaseModel):
         self.stages = nn.ModuleList()
         self.downsamples = nn.ModuleList()
 
-        # Linearly increasing drop-path rates across all blocks (paper practice)
+        # Linearly increasing drop-path rates across all blocks (pure Python
+        # so meta-device construction works without device transfers).
         total_blocks = sum(depths)
         dp_max = drop_path_rate if drop_path_rate is not None else dropout_rate * 0.5
-        dp_rates = torch.linspace(0, dp_max, total_blocks).tolist()
+        dp_rates = (
+            [dp_max * idx / (total_blocks - 1) for idx in range(total_blocks)]
+            if total_blocks > 1
+            else [0.0]
+        )
         block_idx = 0
 
         for i in range(len(depths)):
@@ -429,7 +451,7 @@ class ConvNeXtTinyPretrained(BaseModel):
         freeze_backbone: bool = False,
         **kwargs,
     ):
-        super().__init__(in_shape, out_size)
+        super().__init__(in_shape, out_size, in_channels=kwargs.get("in_channels"))
 
         if not CONVNEXT_PRETRAINED_AVAILABLE:
             raise ImportError(

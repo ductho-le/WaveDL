@@ -577,11 +577,10 @@ class TestGUIWorkspace(unittest.TestCase):
         ):
             self.assertIn(expected, html)
 
-        # Verify exact parity with live model registry when ML stack is importable
-        try:
-            from wavedl.models import list_models
-        except Exception:
+        # Verify exact parity with live model registry when ML stack is installed
+        if importlib.util.find_spec("torch") is None:
             return
+        from wavedl.models import list_models
 
         catalog_names = set(re.findall(r'\{\s*name:\s*"([^"]+)"\s*,\s*cat:', script))
         self.assertEqual(catalog_names, set(list_models()))
@@ -743,6 +742,365 @@ class TestGUIWorkspace(unittest.TestCase):
         ):
             app.main()
         self.assertEqual(raised.exception.code, 2)
+
+    def test_wildcard_allow_remote_requires_allowed_hosts(self):
+        with (
+            patch.object(
+                sys,
+                "argv",
+                ["wavedl-gui", "--host", "0.0.0.0", "--allow-remote", "--no-browser"],
+            ),
+            self.assertRaises(SystemExit) as raised,
+        ):
+            app.main()
+        self.assertEqual(raised.exception.code, 2)
+
+    def test_invalid_port_rejected_and_find_free_port_capped(self):
+        for bad_port in ("0", "-1", "65536", "70000"):
+            with (
+                self.subTest(port=bad_port),
+                patch.object(
+                    sys,
+                    "argv",
+                    ["wavedl-gui", "--port", bad_port, "--no-browser"],
+                ),
+                self.assertRaises(SystemExit) as raised,
+            ):
+                app.main()
+            self.assertEqual(raised.exception.code, 2)
+
+        # Ensure _find_free_port never attempts ports > 65535
+        port = app._find_free_port("127.0.0.1", 65530)
+        self.assertTrue(1 <= port <= 65535)
+
+    def test_remote_mode_omits_html_token_and_enforces_allowed_hosts(self):
+        import http.client
+
+        class _RemoteServer(ThreadingHTTPServer):
+            allow_remote = True
+            extra_allowed_hosts = frozenset(
+                {"127.0.0.1", "localhost", "::1", "gpu-node-03"}
+            )
+
+        remote_server = _RemoteServer(("127.0.0.1", 0), app.WaveDLGUIHandler)
+        remote_thread = threading.Thread(
+            target=remote_server.serve_forever, daemon=True
+        )
+        remote_thread.start()
+        try:
+            port = remote_server.server_port
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            try:
+                # Unknown Host (DNS rebinding) must be rejected with 403 even on wildcard/remote
+                conn.request("GET", "/", headers={"Host": f"evil.example:{port}"})
+                rebinding_resp = conn.getresponse()
+                rebinding_resp.read()
+                self.assertEqual(rebinding_resp.status, 403)
+
+                # Configured hostname (M22) is accepted, and HTML must NOT embed SESSION_TOKEN
+                conn.request("GET", "/", headers={"Host": f"gpu-node-03:{port}"})
+                ok_resp = conn.getresponse()
+                html = ok_resp.read().decode("utf-8")
+                self.assertEqual(ok_resp.status, 200)
+                self.assertIn('<meta name="wavedl-token" content="" />', html)
+                self.assertNotIn(app.SESSION_TOKEN, html)
+
+                # API call with matching Host + valid token succeeds; cross-origin fails
+                conn.request(
+                    "POST",
+                    "/api/config/parse",
+                    body=json.dumps({"raw_yaml": "model: cnn\n"}),
+                    headers={
+                        "Host": f"gpu-node-03:{port}",
+                        "Origin": f"http://gpu-node-03:{port}",
+                        "Content-Type": "application/json",
+                        "X-WaveDL-Token": app.SESSION_TOKEN,
+                    },
+                )
+                post_ok = conn.getresponse()
+                post_ok.read()
+                self.assertEqual(post_ok.status, 200)
+
+                conn.request(
+                    "POST",
+                    "/api/config/parse",
+                    body=json.dumps({"raw_yaml": "model: cnn\n"}),
+                    headers={
+                        "Host": f"gpu-node-03:{port}",
+                        "Origin": f"http://evil.example:{port}",
+                        "Content-Type": "application/json",
+                        "X-WaveDL-Token": app.SESSION_TOKEN,
+                    },
+                )
+                post_bad = conn.getresponse()
+                post_bad.read()
+                self.assertEqual(post_bad.status, 403)
+            finally:
+                conn.close()
+        finally:
+            remote_server.shutdown()
+            remote_server.server_close()
+            remote_thread.join(timeout=5)
+
+    def test_restrict_workspace_blocks_yaml_and_import_module_escapes(self):
+        outside = tempfile.TemporaryDirectory(prefix="wavedl-outside-")
+        self.addCleanup(outside.cleanup)
+        outside_dir = Path(outside.name).resolve()
+        outside_py = outside_dir / "evil.py"
+        outside_py.write_text("x = 1\n", encoding="utf-8")
+        (self.root / "ckpt").mkdir()
+        (self.root / "test.npz").touch()
+        in_ws_py = self.root / "custom_mod.py"
+        in_ws_py.write_text("x = 1\n", encoding="utf-8")
+
+        with patch.object(app, "RESTRICT_WORKSPACE", True):
+            # Out-of-workspace import_modules in /api/test/start must be blocked
+            with self.assertRaises(HTTPError) as err:
+                self.request(
+                    "/api/test/start",
+                    {
+                        "mode": "test",
+                        "checkpoint": "ckpt",
+                        "data_path": "test.npz",
+                        "import_modules": [str(outside_py)],
+                    },
+                )
+            self.assertEqual(err.exception.code, 400)
+            self.assertIn("escapes workspace", err.exception.read().decode())
+            err.exception.close()
+
+            # Out-of-workspace YAML path keys in /api/train/start must be blocked
+            for key, bad_val in (
+                ("data_path", str(outside_dir / "secret.npz")),
+                ("val_data_path", str(outside_dir / "val.npz")),
+                ("output_dir", str(outside_dir / "out")),
+                ("cache_dir", str(outside_dir / "cache")),
+                ("resume", str(outside_dir / "ckpt")),
+                ("constraint_file", str(outside_py)),
+                ("import_modules", [str(outside_py)]),
+            ):
+                with self.subTest(yaml_key=key):
+                    with self.assertRaises(HTTPError) as train_err:
+                        self.request(
+                            "/api/train/start",
+                            {"config": {"model": "cnn", key: bad_val}},
+                        )
+                    self.assertEqual(train_err.exception.code, 400)
+                    self.assertIn(
+                        "escapes workspace", train_err.exception.read().decode()
+                    )
+                    train_err.exception.close()
+
+            # Existing on-disk config.yaml with escaping paths must also be rejected when launched by path
+            (self.root / "bad.yaml").write_text(
+                f"model: cnn\noutput_dir: {outside_dir}\n", encoding="utf-8"
+            )
+            with self.assertRaises(HTTPError) as disk_err:
+                self.request("/api/train/start", {"path": "bad.yaml"})
+            self.assertEqual(disk_err.exception.code, 400)
+            self.assertIn("escapes workspace", disk_err.exception.read().decode())
+            disk_err.exception.close()
+
+            # In-workspace .py import_modules and dotted module names are allowed
+            child = "import sys; print('ok')"
+            with patch.object(
+                app,
+                "_resolve_wavedl_command",
+                return_value=[sys.executable, "-c", child],
+            ):
+                self.request(
+                    "/api/test/start",
+                    {
+                        "mode": "test",
+                        "checkpoint": "ckpt",
+                        "data_path": "test.npz",
+                        "import_modules": [str(in_ws_py), "wavedl.models"],
+                    },
+                )
+            self.assertEqual(self.trainer.process.wait(timeout=10), 0)
+
+    def test_stop_kills_orphan_descendant_holding_stdout_pipe(self):
+        if os.name != "posix":
+            self.skipTest("POSIX process-group test")
+        import time
+
+        script = (
+            "import subprocess, sys, time; "
+            "p = subprocess.Popen([sys.executable, '-c', "
+            "'import signal, time; signal.signal(signal.SIGINT, signal.SIG_IGN); "
+            'print("CHILD_" + "READY", flush=True); time.sleep(30)\']); '
+            "time.sleep(30)"
+        )
+        self.trainer.run([sys.executable, "-c", script])
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
+            if any(line == "CHILD_READY" for line in self.trainer.logs):
+                break
+            time.sleep(0.05)
+        self.assertTrue(any(line == "CHILD_READY" for line in self.trainer.logs))
+        pgid = self.trainer._pgid
+        self.assertIsNotNone(pgid)
+
+        status = self.trainer.stop(sigint_timeout=0.5, sigterm_timeout=0.5)
+        self.assertFalse(status["running"])
+        self.assertFalse(self.trainer.is_running())
+        self.assertIsNotNone(status["exit_code"])
+        with self.assertRaises(ProcessLookupError):
+            os.killpg(pgid, 0)
+
+        # A subsequent job must start cleanly without being wedged
+        self.trainer.run([sys.executable, "-c", "print('recovered')"])
+        self.assertEqual(self.trainer.process.wait(timeout=10), 0)
+
+    def test_stream_output_reaps_orphan_after_leader_natural_exit(self):
+        if os.name != "posix":
+            self.skipTest("POSIX process-group test")
+        import time
+
+        self.trainer._orphan_grace_timeout = 0.4
+        script = (
+            "import subprocess, sys; "
+            "subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)']); "
+            "print('LEADER_DONE', flush=True)"
+        )
+        self.trainer.run([sys.executable, "-c", script])
+        pgid = self.trainer._pgid
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline and self.trainer.is_running():
+            time.sleep(0.05)
+        self.assertFalse(self.trainer.is_running())
+        self.assertEqual(self.trainer.exit_code, 0)
+        with self.assertRaises(ProcessLookupError):
+            os.killpg(pgid, 0)
+
+    def test_nested_yaml_serialization_and_stdlib_bool_parity(self):
+        cfg = {
+            "model": "unet_fwi",
+            "model_kwargs": {
+                "strides": [[2, 1], [2, 1]],
+                "blocks": [{"k": 3, "on": True}],
+                "no": "literal",
+                "a: b": 7,
+            },
+        }
+        dumped = app.format_config_yaml(cfg)
+        self.assertIn("strides: [[2, 1], [2, 1]]", dumped)
+        self.assertIn('"no": literal', dumped)
+        self.assertIn('"a: b": 7', dumped)
+
+        for label, use_pyyaml in (("pyyaml", True), ("stdlib", False)):
+            if use_pyyaml and app._pyyaml is None:
+                continue
+            with self.subTest(parser=label):
+                ctx = (
+                    patch.object(app, "_pyyaml", None)
+                    if not use_pyyaml
+                    else patch.object(app, "_pyyaml", app._pyyaml)
+                )
+                with ctx:
+                    parsed = app.parse_yaml_text(dumped)
+                    self.assertEqual(parsed["model_kwargs"], cfg["model_kwargs"])
+
+                    bool_yaml = (
+                        "model: cnn\n"
+                        "compile: no\n"
+                        "pretrained: off\n"
+                        "wandb: yes\n"
+                        "fresh: on\n"
+                        "precision: no\n"
+                    )
+                    bp = app.parse_yaml_text(bool_yaml)
+                    self.assertIs(bp["compile"], False)
+                    self.assertIs(bp["pretrained"], False)
+                    self.assertIs(bp["wandb"], True)
+                    self.assertIs(bp["fresh"], True)
+                    self.assertEqual(bp["precision"], "no")
+
+                    with self.assertRaises(ValueError):
+                        app.parse_yaml_text("- item1\n- item2\n")
+
+    def test_tiff_plot_format_handler_timeout_and_frontend_guards(self):
+        self.assertIn("tiff", app._VALID_PLOT_FORMATS)
+        self.assertGreater(app.WaveDLGUIHandler.timeout, 0)
+        html = self.request("/").decode()
+        script = self.request("/app.js").decode()
+        self.assertIn('<option value="tiff">tiff</option>', html)
+        self.assertIn('onblur="onCvBlur()"', html)
+        self.assertIn('id="tokenModal"', html)
+        self.assertIn("clearStaleModelKwargs(", script)
+        self.assertIn("submitRemoteToken(", script)
+        self.assertIn("fmtFlow(", script)
+
+        if importlib.util.find_spec("torch") is not None:
+            models = app._discover_registered_models()
+            self.assertIsNotNone(models)
+            by_name = {m["name"]: m for m in models}
+            self.assertEqual(by_name["mamba_1d"]["dims"], ["1D"])
+            self.assertEqual(by_name["resnet3d_18"]["dims"], ["3D"])
+            self.assertIn("field", by_name["unet_field"]["dims"])
+            self.assertIn("1D", by_name["cnn"]["dims"])
+            self.assertIn("3D", by_name["cnn"]["dims"])
+
+    def test_windows_stop_uses_taskkill_tree_and_guards_oserror(self):
+        from unittest.mock import MagicMock
+
+        fake_proc = MagicMock()
+        fake_proc.pid = 4321
+        fake_proc.poll.return_value = None
+        fake_proc.send_signal.side_effect = OSError("console unavailable")
+
+        with (
+            patch.object(app.os, "name", "nt"),
+            patch.object(app.signal, "CTRL_BREAK_EVENT", 1, create=True),
+            patch.object(app.subprocess, "run") as mock_run,
+        ):
+            self.trainer._signal_process_tree(fake_proc, None, "int")
+            self.trainer._signal_process_tree(fake_proc, None, "term")
+            self.trainer._signal_process_tree(fake_proc, None, "kill")
+
+        fake_proc.send_signal.assert_called_once_with(1)
+        called_cmds = [call.args[0] for call in mock_run.call_args_list]
+        self.assertEqual(called_cmds.count(["taskkill", "/T", "/PID", "4321"]), 2)
+        self.assertIn(["taskkill", "/F", "/T", "/PID", "4321"], called_cmds)
+        fake_proc.terminate.assert_not_called()
+
+    def test_parse_allowed_hosts_supports_ipv6_and_rejects_malformed(self):
+        parsed = app._parse_allowed_hosts(
+            "2001:db8::1, [fe80::1], 192.168.1.50, GPU-Node.Local"
+        )
+        self.assertEqual(
+            parsed, {"2001:db8::1", "fe80::1", "192.168.1.50", "gpu-node.local"}
+        )
+        for bad in ("myhost:7860", "2001:db8::1:xyz", "user@myhost", "http://a.com"):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                app._parse_allowed_hosts(bad)
+
+    def test_stream_output_reaps_chatty_orphan_after_leader_exit(self):
+        if os.name != "posix":
+            self.skipTest("POSIX process-group test")
+        import time
+
+        self.trainer._orphan_grace_timeout = 0.4
+        child_code = (
+            "import time\\n"
+            "for _ in range(200):\\n"
+            '    print("tick", flush=True)\\n'
+            "    time.sleep(0.05)"
+        )
+        script = (
+            "import subprocess, sys; "
+            f"subprocess.Popen([sys.executable, '-c', '{child_code}']); "
+            "print('LEADER_DONE', flush=True)"
+        )
+        self.trainer.run([sys.executable, "-c", script])
+        pgid = self.trainer._pgid
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline and self.trainer.is_running():
+            time.sleep(0.05)
+        self.assertFalse(self.trainer.is_running())
+        self.assertEqual(self.trainer.exit_code, 0)
+        with self.assertRaises(ProcessLookupError):
+            os.killpg(pgid, 0)
 
 
 if __name__ == "__main__":

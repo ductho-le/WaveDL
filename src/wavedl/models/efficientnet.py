@@ -51,7 +51,8 @@ except ImportError:
     EfficientNet_B7_Weights = None
     TORCHVISION_AVAILABLE = False
 
-from wavedl.models.base import BaseModel
+from wavedl.models._pretrained_utils import make_batchnorm_singleton_safe
+from wavedl.models.base import BaseModel, validate_dropout_rate
 from wavedl.models.registry import register_model
 
 
@@ -78,7 +79,7 @@ class EfficientNetBase(BaseModel):
         freeze_backbone: bool = False,
         **kwargs,
     ):
-        super().__init__(in_shape, out_size)
+        super().__init__(in_shape, out_size, in_channels=kwargs.get("in_channels"))
 
         if not TORCHVISION_AVAILABLE:
             raise ImportError(
@@ -86,9 +87,9 @@ class EfficientNetBase(BaseModel):
                 "Install with: pip install torchvision"
             )
 
-        if len(in_shape) != 2:
+        if len(self.in_shape) != 2:
             raise ValueError(
-                f"EfficientNet requires 2D input (H, W), got {len(in_shape)}D. "
+                f"EfficientNet requires 2D input (H, W), got {len(self.in_shape)}D. "
                 "For 1D/3D data, use ResNet or CNN instead."
             )
 
@@ -99,13 +100,14 @@ class EfficientNetBase(BaseModel):
                     f"EfficientNet requires each spatial axis >= {min_size}, "
                     f"but axis {i} has size {s}."
                 )
+        dropout_rate = validate_dropout_rate(dropout_rate)
 
         self.pretrained = pretrained
         self.dropout_rate = dropout_rate
         self.freeze_backbone = freeze_backbone
 
         # Load pretrained model
-        weights = weights_class.IMAGENET1K_V1 if pretrained else None
+        weights = weights_class.DEFAULT if pretrained else None
         self.backbone = model_fn(weights=weights)
 
         # Get the classifier input features
@@ -122,6 +124,7 @@ class EfficientNetBase(BaseModel):
 
         # Adapt first conv for single-channel input
         self._adapt_input_channels()
+        make_batchnorm_singleton_safe(self.backbone)
 
         # Optionally freeze backbone
         if freeze_backbone:

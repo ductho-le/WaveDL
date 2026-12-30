@@ -30,6 +30,7 @@ Author: Ductho Le (ductho.le@outlook.com)
 """
 
 import copy
+import math
 import warnings
 from numbers import Integral
 from typing import Any, ClassVar
@@ -150,6 +151,24 @@ class SelectiveSSM(nn.Module):
 
         # Learnable SSM matrices
         self.dt_proj = nn.Linear(1, self.d_inner, bias=True)
+        # Initialize dt_proj so softplus(dt_proj(dt_in)) spans log-uniform
+        # [0.001, 0.1] at init (Gu & Dao, 2023), preventing excessive initial
+        # decay that otherwise suppresses distant tokens/image borders.
+        dt_min, dt_max, dt_init_floor = 0.001, 0.1, 1e-4
+        dt_scale = 0.1
+        with torch.no_grad():
+            nn.init.uniform_(self.dt_proj.weight, -dt_scale, dt_scale)
+            dt = torch.exp(
+                torch.rand(
+                    self.d_inner,
+                    device=self.dt_proj.bias.device,
+                    dtype=torch.float32,
+                )
+                * (math.log(dt_max) - math.log(dt_min))
+                + math.log(dt_min)
+            ).clamp(min=dt_init_floor)
+            inv_dt = dt + torch.log(-torch.expm1(-dt))
+            self.dt_proj.bias.copy_(inv_dt.to(dtype=self.dt_proj.bias.dtype))
         self.A_log = nn.Parameter(
             torch.log(torch.arange(1, d_state + 1, dtype=torch.float32))
         )
@@ -249,8 +268,8 @@ class SelectiveSSM(nn.Module):
             A = -torch.exp(self.A_log.to(dtype=scan_dtype).clamp(max=20.0))
             D_scan = self.D.to(dtype=scan_dtype)
 
-            # Use chunked scan for long sequences, direct scan for short
-            if L > MAX_SAFE_SEQUENCE_LENGTH:
+            # Use chunked scan when sequence exceeds chunk_size, direct scan otherwise
+            if self.chunk_size < L:
                 y = self._chunked_selective_scan(
                     x_scan, delta, A, B_scan, C_scan, D_scan
                 )
@@ -484,7 +503,7 @@ class Mamba1DBase(BaseModel):
         chunk_size: int = 256,
         **kwargs,
     ):
-        super().__init__(in_shape, out_size)
+        super().__init__(in_shape, out_size, in_channels=kwargs.get("in_channels"))
 
         if len(self.in_shape) != 1:
             raise ValueError(
@@ -588,7 +607,7 @@ class Mamba1DBase(BaseModel):
         return self.head(x)
 
     @classmethod
-    def get_default_config(cls) -> dict[str, int | float]:
+    def get_default_config(cls) -> dict[str, Any]:
         return {
             "d_model": 256,
             "n_layers": 8,
@@ -596,6 +615,8 @@ class Mamba1DBase(BaseModel):
             "d_conv": 4,
             "expand": 2,
             "dropout_rate": 0.1,
+            "chunk_size": 256,
+            **copy.deepcopy(getattr(cls, "_variant_defaults", {})),
         }
 
 
@@ -626,7 +647,7 @@ class VisionMambaBase(BaseModel):
         chunk_size: int = 256,
         **kwargs,
     ):
-        super().__init__(in_shape, out_size)
+        super().__init__(in_shape, out_size, in_channels=kwargs.get("in_channels"))
 
         if len(self.in_shape) != 2:
             raise ValueError(
@@ -803,6 +824,7 @@ class VisionMambaBase(BaseModel):
             "d_conv": 4,
             "expand": 2,
             "dropout_rate": 0.1,
+            "chunk_size": 256,
             **copy.deepcopy(getattr(cls, "_variant_defaults", {})),
         }
 
@@ -830,18 +852,6 @@ class Mamba1D(Mamba1DBase):
         "d_model": 256,
         "n_layers": 8,
     }
-
-    @classmethod
-    def get_default_config(cls) -> dict[str, Any]:
-        return {
-            "d_model": 256,
-            "n_layers": 8,
-            "d_state": 16,
-            "d_conv": 4,
-            "expand": 2,
-            "dropout_rate": 0.1,
-            **copy.deepcopy(cls._variant_defaults),
-        }
 
     def __init__(self, in_shape: tuple[int], out_size: int, **kwargs):
         super().__init__(

@@ -32,7 +32,9 @@ _TUPLE_SHAPE_KEYS = frozenset({"in_shape", "target_shape"})
 
 def _encode_json_value(value: Any) -> Any:
     """Convert Python/NumPy primitives into strict RFC-8259 JSON values."""
-    if value is None or isinstance(value, (bool, str)):
+    if isinstance(value, (bool, np.bool_)):
+        return bool(value)
+    if value is None or isinstance(value, str):
         return value
     if isinstance(value, (int, np.integer)):
         return int(value)
@@ -122,11 +124,13 @@ def save_training_meta(meta: dict[str, Any], directory: str | Path) -> Path:
     return saved
 
 
-def load_training_meta(directory: str | Path) -> dict[str, Any] | None:
+def load_training_meta(
+    directory: str | Path, *, allow_pickle: bool = False
+) -> dict[str, Any] | None:
     """Load checkpoint metadata, preferring safe ``training_meta.json``.
 
     Falls back to legacy ``training_meta.pkl`` only when ``training_meta.json``
-    is absent.
+    is absent and ``allow_pickle=True``.
     """
     target_dir = Path(directory)
     json_path = target_dir / TRAINING_META_JSON
@@ -145,6 +149,11 @@ def load_training_meta(directory: str | Path) -> dict[str, Any] | None:
 
     pkl_path = target_dir / TRAINING_META_PKL
     if pkl_path.is_file():
+        if not allow_pickle:
+            raise ValueError(
+                f"Legacy pickle metadata '{pkl_path}' requires --allow_pickle "
+                "(allow_pickle=True). Pickled files can execute arbitrary code."
+            )
         with pkl_path.open("rb") as file:
             meta = pickle.load(file)
         if not isinstance(meta, dict):
@@ -153,30 +162,119 @@ def load_training_meta(directory: str | Path) -> dict[str, Any] | None:
     return None
 
 
+def _validate_scaler_array(
+    value: Any,
+    name: str,
+    *,
+    expected_ndim: int | None = None,
+    expected_shape: tuple[int, ...] | None = None,
+    positive: bool = False,
+    non_negative: bool = False,
+) -> np.ndarray:
+    """Validate and convert a scaler statistic array to finite ``float64``."""
+    try:
+        arr = np.asarray(value, dtype=np.float64)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(
+            f"Invalid scaler statistic '{name}': expected finite numeric array."
+        ) from exc
+    if arr.size == 0 or not np.isfinite(arr).all():
+        raise ValueError(f"Scaler statistic '{name}' must be non-empty and finite.")
+    if expected_ndim is not None and arr.ndim != expected_ndim:
+        raise ValueError(
+            f"Scaler statistic '{name}' must be {expected_ndim}D, got {arr.ndim}D "
+            f"(shape {arr.shape})."
+        )
+    if expected_shape is not None and tuple(arr.shape) != expected_shape:
+        raise ValueError(
+            f"Scaler statistic '{name}' expected shape {expected_shape}, "
+            f"got {tuple(arr.shape)}."
+        )
+    if positive and not (arr > 0.0).all():
+        raise ValueError(f"Scaler statistic '{name}' must be strictly positive.")
+    if non_negative and not (arr >= 0.0).all():
+        raise ValueError(f"Scaler statistic '{name}' must be non-negative.")
+    return arr
+
+
+def _validate_positive_shape(value: Any, name: str) -> tuple[int, ...]:
+    """Validate a non-empty sequence of positive integer dimensions."""
+    if not isinstance(value, (list, tuple)) or len(value) == 0:
+        raise ValueError(f"Scaler '{name}' must be a non-empty sequence of ints.")
+    dims: list[int] = []
+    for entry in value:
+        if isinstance(entry, (bool, np.bool_)) or not isinstance(
+            entry, (int, np.integer)
+        ):
+            raise ValueError(
+                f"Scaler '{name}' dimensions must be positive integers, got {value!r}."
+            )
+        dim = int(entry)
+        if dim <= 0:
+            raise ValueError(
+                f"Scaler '{name}' dimensions must be positive integers, got {value!r}."
+            )
+        dims.append(dim)
+    return tuple(dims)
+
+
 def _serialize_builtin_scaler(scaler: Any) -> dict[str, Any] | None:
     """Convert built-in WaveDL/sklearn target scalers to a strict JSON dict."""
     from .preprocessing import MinMaxTargetScaler
     from .targets import SpatialTargetScaler
 
     if isinstance(scaler, MinMaxTargetScaler):
+        bounds = _validate_scaler_array(scaler.bounds, "bounds", expected_shape=(2,))
+        low, high = float(bounds[0]), float(bounds[1])
+        if low >= high or not math.isfinite(high - low):
+            raise ValueError(
+                f"MinMaxTargetScaler bounds must satisfy finite low < high, got {scaler.bounds!r}."
+            )
+        target_shape = _validate_positive_shape(scaler.target_shape_, "target_shape_")
         return {
             "format": "wavedl_scaler_v1",
             "type": "minmax",
-            "bounds": [float(scaler.bounds[0]), float(scaler.bounds[1])],
-            "target_shape_": [int(v) for v in scaler.target_shape_],
+            "bounds": [low, high],
+            "target_shape_": list(target_shape),
         }
     if isinstance(scaler, SpatialTargetScaler):
         if not hasattr(scaler, "scale_") or not hasattr(scaler, "mean_"):
             raise ValueError("Cannot serialize an unfitted SpatialTargetScaler.")
+        eps = float(scaler.eps)
+        if not math.isfinite(eps) or eps <= 0.0:
+            raise ValueError(
+                f"SpatialTargetScaler eps must be finite and > 0, got {eps!r}."
+            )
+        target_shape = _validate_positive_shape(scaler.target_shape_, "target_shape_")
+        if len(target_shape) != 3:
+            raise ValueError(
+                f"SpatialTargetScaler target_shape_ must be 3D (C, H, W), got {target_shape}."
+            )
+        channels = target_shape[0]
+        if int(scaler.n_features_in_) != channels:
+            raise ValueError(
+                f"SpatialTargetScaler n_features_in_ ({scaler.n_features_in_}) "
+                f"does not match target_shape_[0] ({channels})."
+            )
+        stat_shape = (channels, 1, 1)
+        mean_arr = _validate_scaler_array(
+            scaler.mean_, "mean_", expected_shape=stat_shape
+        )
+        scale_arr = _validate_scaler_array(
+            scaler.scale_, "scale_", expected_shape=stat_shape, positive=True
+        )
+        var_arr = _validate_scaler_array(
+            scaler.var_, "var_", expected_shape=stat_shape, non_negative=True
+        )
         return {
             "format": "wavedl_scaler_v1",
             "type": "spatial",
-            "eps": float(scaler.eps),
-            "mean_": np.asarray(scaler.mean_, dtype=np.float64).tolist(),
-            "scale_": np.asarray(scaler.scale_, dtype=np.float64).tolist(),
-            "var_": np.asarray(scaler.var_, dtype=np.float64).tolist(),
-            "target_shape_": [int(v) for v in scaler.target_shape_],
-            "n_features_in_": int(scaler.n_features_in_),
+            "eps": eps,
+            "mean_": mean_arr.tolist(),
+            "scale_": scale_arr.tolist(),
+            "var_": var_arr.tolist(),
+            "target_shape_": list(target_shape),
+            "n_features_in_": channels,
             "n_samples_seen_": int(getattr(scaler, "n_samples_seen_", 0)),
             "normalization_version_": int(
                 getattr(
@@ -189,6 +287,39 @@ def _serialize_builtin_scaler(scaler: Any) -> dict[str, Any] | None:
     if isinstance(scaler, StandardScaler):
         if not hasattr(scaler, "scale_") or not hasattr(scaler, "mean_"):
             raise ValueError("Cannot serialize an unfitted StandardScaler.")
+        n_features = int(
+            getattr(
+                scaler,
+                "n_features_in_",
+                len(scaler.scale_) if scaler.scale_ is not None else 0,
+            )
+        )
+        if n_features <= 0:
+            raise ValueError(
+                f"StandardScaler n_features_in_ must be positive, got {n_features}."
+            )
+        mean_out = (
+            None
+            if scaler.mean_ is None
+            else _validate_scaler_array(
+                scaler.mean_, "mean_", expected_shape=(n_features,)
+            ).tolist()
+        )
+        scale_out = (
+            None
+            if scaler.scale_ is None
+            else _validate_scaler_array(
+                scaler.scale_, "scale_", expected_shape=(n_features,), positive=True
+            ).tolist()
+        )
+        var_raw = getattr(scaler, "var_", None)
+        var_out = (
+            None
+            if var_raw is None
+            else _validate_scaler_array(
+                var_raw, "var_", expected_shape=(n_features,), non_negative=True
+            ).tolist()
+        )
         n_seen = getattr(scaler, "n_samples_seen_", 0)
         if isinstance(n_seen, np.ndarray):
             n_seen_out: Any = n_seen.astype(np.int64).tolist()
@@ -199,22 +330,10 @@ def _serialize_builtin_scaler(scaler: Any) -> dict[str, Any] | None:
             "type": "standard",
             "with_mean": bool(getattr(scaler, "with_mean", True)),
             "with_std": bool(getattr(scaler, "with_std", True)),
-            "mean_": None
-            if scaler.mean_ is None
-            else np.asarray(scaler.mean_, dtype=np.float64).tolist(),
-            "scale_": None
-            if scaler.scale_ is None
-            else np.asarray(scaler.scale_, dtype=np.float64).tolist(),
-            "var_": None
-            if getattr(scaler, "var_", None) is None
-            else np.asarray(scaler.var_, dtype=np.float64).tolist(),
-            "n_features_in_": int(
-                getattr(
-                    scaler,
-                    "n_features_in_",
-                    len(scaler.scale_) if scaler.scale_ is not None else 0,
-                )
-            ),
+            "mean_": mean_out,
+            "scale_": scale_out,
+            "var_": var_out,
+            "n_features_in_": n_features,
             "n_samples_seen_": n_seen_out,
         }
         return payload
@@ -231,42 +350,108 @@ def _deserialize_builtin_scaler(payload: dict[str, Any]) -> Any:
 
     scaler_type = payload.get("type")
     if scaler_type == "minmax":
-        bounds = payload["bounds"]
-        target_shape = tuple(int(v) for v in payload["target_shape_"])
-        return MinMaxTargetScaler(bounds, target_shape)
+        bounds_arr = _validate_scaler_array(
+            payload.get("bounds"), "bounds", expected_shape=(2,)
+        )
+        low, high = float(bounds_arr[0]), float(bounds_arr[1])
+        if low >= high or not math.isfinite(high - low):
+            raise ValueError(
+                f"MinMaxTargetScaler bounds must satisfy finite low < high, got {payload.get('bounds')!r}."
+            )
+        target_shape = _validate_positive_shape(
+            payload.get("target_shape_"), "target_shape_"
+        )
+        return MinMaxTargetScaler([low, high], target_shape)
 
     if scaler_type == "spatial":
-        scaler = SpatialTargetScaler(eps=float(payload.get("eps", 1e-12)))
-        scaler.mean_ = np.asarray(payload["mean_"], dtype=np.float64)
-        scaler.scale_ = np.asarray(payload["scale_"], dtype=np.float64)
-        scaler.var_ = np.asarray(payload["var_"], dtype=np.float64)
-        scaler.target_shape_ = tuple(int(v) for v in payload["target_shape_"])
-        scaler.n_features_in_ = int(payload["n_features_in_"])
+        try:
+            eps = float(payload.get("eps", 1e-12))
+        except (TypeError, ValueError) as exc:
+            raise ValueError("SpatialTargetScaler eps must be finite and > 0.") from exc
+        if not math.isfinite(eps) or eps <= 0.0:
+            raise ValueError(
+                f"SpatialTargetScaler eps must be finite and > 0, got {eps!r}."
+            )
+        target_shape = _validate_positive_shape(
+            payload.get("target_shape_"), "target_shape_"
+        )
+        if len(target_shape) != 3:
+            raise ValueError(
+                f"SpatialTargetScaler target_shape_ must be 3D (C, H, W), got {target_shape}."
+            )
+        channels = target_shape[0]
+        n_features = payload.get("n_features_in_")
+        if (
+            isinstance(n_features, (bool, np.bool_))
+            or not isinstance(n_features, (int, np.integer))
+            or int(n_features) != channels
+        ):
+            raise ValueError(
+                f"SpatialTargetScaler n_features_in_ ({n_features!r}) "
+                f"must equal target_shape_[0] ({channels})."
+            )
+        stat_shape = (channels, 1, 1)
+        scaler = SpatialTargetScaler(eps=eps)
+        scaler.mean_ = _validate_scaler_array(
+            payload.get("mean_"), "mean_", expected_shape=stat_shape
+        )
+        scaler.scale_ = _validate_scaler_array(
+            payload.get("scale_"), "scale_", expected_shape=stat_shape, positive=True
+        )
+        scaler.var_ = _validate_scaler_array(
+            payload.get("var_"), "var_", expected_shape=stat_shape, non_negative=True
+        )
+        scaler.target_shape_ = target_shape
+        scaler.n_features_in_ = channels
         scaler.n_samples_seen_ = int(payload.get("n_samples_seen_", 0))
         scaler.normalization_version_ = int(payload.get("normalization_version_", 0))
         return scaler
 
     if scaler_type == "standard":
+        n_features_raw = payload.get("n_features_in_")
+        if (
+            isinstance(n_features_raw, (bool, np.bool_))
+            or not isinstance(n_features_raw, (int, np.integer))
+            or int(n_features_raw) <= 0
+        ):
+            raise ValueError(
+                f"StandardScaler n_features_in_ must be a positive int, got {n_features_raw!r}."
+            )
+        n_features = int(n_features_raw)
+        with_mean = bool(payload.get("with_mean", True))
+        with_std = bool(payload.get("with_std", True))
+        mean_raw = payload.get("mean_")
+        scale_raw = payload.get("scale_")
+        var_raw = payload.get("var_")
+        if with_mean and mean_raw is None:
+            raise ValueError("StandardScaler with_mean=True requires non-null 'mean_'.")
+        if with_std and scale_raw is None:
+            raise ValueError("StandardScaler with_std=True requires non-null 'scale_'.")
+
         scaler = _Float64StandardScaler(
-            with_mean=bool(payload.get("with_mean", True)),
-            with_std=bool(payload.get("with_std", True)),
+            with_mean=with_mean,
+            with_std=with_std,
         )
         scaler.mean_ = (
             None
-            if payload.get("mean_") is None
-            else np.asarray(payload["mean_"], dtype=np.float64)
+            if mean_raw is None
+            else _validate_scaler_array(mean_raw, "mean_", expected_shape=(n_features,))
         )
         scaler.scale_ = (
             None
-            if payload.get("scale_") is None
-            else np.asarray(payload["scale_"], dtype=np.float64)
+            if scale_raw is None
+            else _validate_scaler_array(
+                scale_raw, "scale_", expected_shape=(n_features,), positive=True
+            )
         )
         scaler.var_ = (
             None
-            if payload.get("var_") is None
-            else np.asarray(payload["var_"], dtype=np.float64)
+            if var_raw is None
+            else _validate_scaler_array(
+                var_raw, "var_", expected_shape=(n_features,), non_negative=True
+            )
         )
-        scaler.n_features_in_ = int(payload["n_features_in_"])
+        scaler.n_features_in_ = n_features
         n_seen = payload.get("n_samples_seen_", 0)
         scaler.n_samples_seen_ = (
             np.asarray(n_seen, dtype=np.int64)
@@ -309,25 +494,33 @@ def find_scaler_path(
     return None
 
 
-def load_scaler_from_path(path: str | Path) -> Any:
+def load_scaler_from_path(path: str | Path, *, allow_pickle: bool = False) -> Any:
     """Load a target scaler from an explicit ``scaler.json`` or legacy ``scaler.pkl`` path."""
     target = Path(path)
     if target.suffix.lower() == ".json":
         with target.open("r", encoding="utf-8") as file:
             payload = json.load(file)
         return _deserialize_builtin_scaler(payload)
+    if not allow_pickle:
+        raise ValueError(
+            f"Legacy pickle scaler '{target}' requires --allow_pickle "
+            "(allow_pickle=True). Pickled files can execute arbitrary code."
+        )
     with target.open("rb") as file:
         return pickle.load(file)
 
 
 def load_scaler(
-    directory: str | Path, *, fallback_parent: bool = False
+    directory: str | Path,
+    *,
+    fallback_parent: bool = False,
+    allow_pickle: bool = False,
 ) -> tuple[Any, Path] | tuple[None, None]:
     """Load a target scaler from ``directory`` (and optionally its parent)."""
     scaler_path = find_scaler_path(directory, fallback_parent=fallback_parent)
     if scaler_path is None:
         return None, None
-    return load_scaler_from_path(scaler_path), scaler_path
+    return load_scaler_from_path(scaler_path, allow_pickle=allow_pickle), scaler_path
 
 
 def copy_or_save_scaler(

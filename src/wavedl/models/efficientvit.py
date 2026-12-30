@@ -34,8 +34,9 @@ import torch
 from wavedl.models._pretrained_utils import (
     build_regression_head,
     infer_backbone_features,
+    make_batchnorm_singleton_safe,
 )
-from wavedl.models.base import BaseModel
+from wavedl.models.base import BaseModel, validate_dropout_rate
 from wavedl.models.registry import register_model
 
 
@@ -57,8 +58,9 @@ class EfficientViTBase(BaseModel):
     """
     EfficientViT base class wrapping timm implementation.
 
-    Uses Cascaded Group Attention for efficient multi-head attention with
-    linear complexity. 2D only due to attention structure.
+    Supports both Microsoft Research EfficientViT-M (Cascaded Group Attention)
+    and MIT EfficientViT-B/L (Multi-Scale Linear Attention). 2D only due to
+    attention structure.
 
     Args:
         in_shape: (H, W) input shape (2D only)
@@ -79,11 +81,11 @@ class EfficientViTBase(BaseModel):
         dropout_rate: float = 0.3,
         **kwargs,
     ):
-        super().__init__(in_shape, out_size)
+        super().__init__(in_shape, out_size, in_channels=kwargs.get("in_channels"))
 
-        if len(in_shape) != 2:
+        if len(self.in_shape) != 2:
             raise ValueError(
-                f"EfficientViT requires 2D input (H, W), got {len(in_shape)}D"
+                f"EfficientViT requires 2D input (H, W), got {len(self.in_shape)}D"
             )
 
         min_size = 16
@@ -93,6 +95,7 @@ class EfficientViTBase(BaseModel):
                     f"EfficientViT requires each spatial axis >= {min_size}, "
                     f"but axis {i} has size {s}."
                 )
+        dropout_rate = validate_dropout_rate(dropout_rate)
 
         self.pretrained = pretrained
         self.freeze_backbone = freeze_backbone
@@ -100,8 +103,8 @@ class EfficientViTBase(BaseModel):
         self.dropout_rate = dropout_rate
         self._target_size = None
         if model_name.startswith("efficientvit_m"):
-            if self.in_shape != (224, 224):
-                self._target_size = (224, 224)
+            self._target_size = (224, 224)
+            if self.in_shape != self._target_size:
                 import warnings
 
                 warnings.warn(
@@ -131,8 +134,9 @@ class EfficientViTBase(BaseModel):
                 f"Failed to load EfficientViT model '{model_name}': {e}"
             ) from e
 
-        # Adapt input channels (3 -> 1) before probing actual output width
+        # Adapt input channels (3 -> 1) and protect singleton spatial BN before probing
         self._adapt_input_channels()
+        make_batchnorm_singleton_safe(self.backbone)
         probe_shape = (
             self._target_size if self._target_size is not None else self.in_shape
         )

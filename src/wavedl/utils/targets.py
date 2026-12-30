@@ -234,24 +234,41 @@ class SpatialTargetScaler:
             )
         return array
 
+    @staticmethod
+    def _chunk_size(array: np.ndarray) -> int:
+        sample_bytes = max(1, math.prod(array.shape[1:]) * 8)
+        return max(1, (32 * 1024 * 1024) // sample_bytes)
+
     def transform(self, values: Any) -> np.ndarray:
         array = self._validate(values)
         dtype = array.dtype if np.issubdtype(array.dtype, np.floating) else np.float64
         result = np.empty_like(array, dtype=dtype)
-        # Keep the fitted moments in float64 during arithmetic. Rounding a
-        # large physical mean to float32 first can shift standardized values
-        # by an entire standard deviation. An output buffer preserves the
-        # input dtype without allocating a full float64 copy of dense maps.
-        np.subtract(array, self.mean_, out=result, dtype=np.float64, casting="unsafe")
-        np.divide(result, self.scale_, out=result, dtype=np.float64, casting="unsafe")
+        if len(array) == 0:
+            return result
+        # Process in bounded ~32 MB float64 chunks so neither large offsets nor
+        # narrow float16/float32 output dtypes overflow intermediate affine ops.
+        chunk_size = self._chunk_size(array)
+        for start in range(0, len(array), chunk_size):
+            stop = min(start + chunk_size, len(array))
+            work = array[start:stop].astype(np.float64, copy=True)
+            work -= self.mean_
+            work /= self.scale_
+            result[start:stop] = work
         return result
 
     def inverse_transform(self, values: Any) -> np.ndarray:
         array = self._validate(values)
         dtype = array.dtype if np.issubdtype(array.dtype, np.floating) else np.float64
         result = np.empty_like(array, dtype=dtype)
-        np.multiply(array, self.scale_, out=result, dtype=np.float64, casting="unsafe")
-        np.add(result, self.mean_, out=result, dtype=np.float64, casting="unsafe")
+        if len(array) == 0:
+            return result
+        chunk_size = self._chunk_size(array)
+        for start in range(0, len(array), chunk_size):
+            stop = min(start + chunk_size, len(array))
+            work = array[start:stop].astype(np.float64, copy=True)
+            work *= self.scale_
+            work += self.mean_
+            result[start:stop] = work
         return result
 
     def fit_transform(self, values: Any) -> np.ndarray:
@@ -278,12 +295,16 @@ class _Float64StandardScaler(StandardScaler):
 
     def transform(self, X: Any, copy: bool | None = None) -> np.ndarray:
         arr = np.asarray(X)
+        if arr.dtype.kind not in "biuf" or not np.isfinite(arr).all():
+            raise ValueError("Targets must contain only finite real values.")
         out_dtype = arr.dtype if np.issubdtype(arr.dtype, np.floating) else np.float64
         res = super().transform(arr.astype(np.float64, copy=False), copy=copy)
         return res.astype(out_dtype, copy=False)
 
     def inverse_transform(self, X: Any, copy: bool | None = None) -> np.ndarray:
         arr = np.asarray(X)
+        if arr.dtype.kind not in "biuf" or not np.isfinite(arr).all():
+            raise ValueError("Targets must contain only finite real values.")
         out_dtype = arr.dtype if np.issubdtype(arr.dtype, np.floating) else np.float64
         res = super().inverse_transform(arr.astype(np.float64, copy=False), copy=copy)
         return res.astype(out_dtype, copy=False)

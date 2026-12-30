@@ -3,6 +3,7 @@
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import sysconfig
@@ -104,7 +105,12 @@ def main():
         "wavedl-hpo",
         "wavedl-gui",
     ):
-        subprocess.run([command, "--help"], check=True, env=env)
+        resolved = shutil.which(command, path=env.get("PATH"))
+        if resolved is None:
+            raise RuntimeError(
+                f"Installed console script '{command}' not found on PATH: {env.get('PATH')}"
+            )
+        subprocess.run([resolved, "--help"], check=True, env=env)
 
 
 if __name__ == "__main__":

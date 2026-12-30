@@ -23,6 +23,7 @@ Author: Ductho Le (ductho.le@outlook.com)
 """
 
 import copy
+from math import isfinite
 from numbers import Integral
 from typing import Any, ClassVar
 
@@ -61,7 +62,7 @@ class PatchEmbed(nn.Module):
 
     def __init__(
         self,
-        in_shape: SpatialShape,
+        in_shape: tuple[int, ...],
         patch_size: int,
         embed_dim: int,
         pad_if_needed: bool = False,
@@ -70,7 +71,7 @@ class PatchEmbed(nn.Module):
 
         if (
             isinstance(patch_size, bool)
-            or not isinstance(patch_size, Integral)
+            or not isinstance(patch_size, (int, Integral))
             or patch_size <= 0
         ):
             raise ValueError(
@@ -302,7 +303,7 @@ class ViTBase(BaseModel):
         pad_if_needed: bool = False,
         **kwargs,
     ):
-        super().__init__(in_shape, out_size)
+        super().__init__(in_shape, out_size, in_channels=kwargs.get("in_channels"))
 
         for param_name, param_val in (
             ("patch_size", patch_size),
@@ -325,9 +326,12 @@ class ViTBase(BaseModel):
         if (
             isinstance(mlp_ratio, bool)
             or not isinstance(mlp_ratio, (int, float))
+            or not isfinite(mlp_ratio)
             or mlp_ratio <= 0
         ):
-            raise ValueError(f"mlp_ratio must be positive, got {mlp_ratio!r}")
+            raise ValueError(
+                f"mlp_ratio must be a finite positive number, got {mlp_ratio!r}"
+            )
         if int(embed_dim * mlp_ratio) < 1:
             raise ValueError(
                 f"int(embed_dim * mlp_ratio) must be >= 1, got {embed_dim} * {mlp_ratio}"

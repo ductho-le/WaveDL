@@ -27,6 +27,7 @@ Author: Ductho Le (ductho.le@outlook.com)
 """
 
 import copy
+from numbers import Integral
 from typing import Any, ClassVar
 
 import torch
@@ -109,7 +110,7 @@ class ConvNeXtV2Block(nn.Module):
         hidden_dim = int(dim * mlp_ratio)
         self.pwconv1 = nn.Linear(dim, hidden_dim)  # Expansion
         self.act = nn.GELU()
-        self.grn = GRN(hidden_dim)  # GRN after expansion (key V2 change)
+        self.grn = GRN(hidden_dim, channels_last=True)  # GRN in channels-last layout
         self.pwconv2 = nn.Linear(hidden_dim, dim)  # Projection
 
         # Residual scale: suppresses residual branch at init so blocks
@@ -123,15 +124,12 @@ class ConvNeXtV2Block(nn.Module):
         self.drop_path = DropPath(drop_path) if drop_path > 0.0 else nn.Identity()
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        # NOTE: This forward has 4 permute round-trips (vs 2 in ConvNeXt V1)
-        # because GRN operates in channels-first between channels-last linear
-        # layers. A channels-last GRN implementation would eliminate 2 permutes.
         residual = x
 
-        # Depthwise conv
+        # Depthwise conv (channels-first)
         x = self.dwconv(x)
 
-        # Move channels to last for LayerNorm and Linear layers
+        # Move channels to last for LayerNorm, MLP, and channels-last GRN
         if self.spatial_dim == 1:
             x = x.permute(0, 2, 1)  # (B, C, L) -> (B, L, C)
         elif self.spatial_dim == 2:
@@ -142,26 +140,7 @@ class ConvNeXtV2Block(nn.Module):
         x = self.norm(x)
         x = self.pwconv1(x)
         x = self.act(x)
-
-        # Move back to channels-first for GRN
-        if self.spatial_dim == 1:
-            x = x.permute(0, 2, 1)  # (B, L, C) -> (B, C, L)
-        elif self.spatial_dim == 2:
-            x = x.permute(0, 3, 1, 2)  # (B, H, W, C) -> (B, C, H, W)
-        else:  # 3D
-            x = x.permute(0, 4, 1, 2, 3)  # (B, D, H, W, C) -> (B, C, D, H, W)
-
-        # Apply GRN (the key V2 innovation)
         x = self.grn(x)
-
-        # Move to channels-last for final projection
-        if self.spatial_dim == 1:
-            x = x.permute(0, 2, 1)
-        elif self.spatial_dim == 2:
-            x = x.permute(0, 2, 3, 1)
-        else:
-            x = x.permute(0, 2, 3, 4, 1)
-
         x = self.pwconv2(x)
 
         # Residual scale (like LayerScale, suppresses branch at init)
@@ -202,34 +181,57 @@ class ConvNeXtV2Base(BaseModel):
         dropout_rate: float = 0.1,
         **kwargs,
     ):
-        super().__init__(in_shape, out_size)
+        super().__init__(in_shape, out_size, in_channels=kwargs.get("in_channels"))
 
         if depths is None:
-            depths = [3, 3, 9, 3]
+            depths_list = [3, 3, 9, 3]
+        elif isinstance(depths, (str, bytes)):
+            raise ValueError(
+                f"depths ({depths!r}) and dims ({dims!r}) must be non-empty integer lists of equal length with positive values."
+            )
         else:
-            depths = list(depths)
-        if dims is None:
-            dims = [96, 192, 384, 768]
-        else:
-            dims = list(dims)
+            try:
+                depths_list = list(depths)
+            except TypeError as exc:
+                raise ValueError(
+                    f"depths ({depths!r}) and dims ({dims!r}) must be non-empty integer lists of equal length with positive values."
+                ) from exc
 
-        self.dim = len(self.in_shape)
-        self.depths = depths
-        self.dims = dims
+        if dims is None:
+            dims_list = [96, 192, 384, 768]
+        elif isinstance(dims, (str, bytes)):
+            raise ValueError(
+                f"depths ({depths!r}) and dims ({dims!r}) must be non-empty integer lists of equal length with positive values."
+            )
+        else:
+            try:
+                dims_list = list(dims)
+            except TypeError as exc:
+                raise ValueError(
+                    f"depths ({depths!r}) and dims ({dims!r}) must be non-empty integer lists of equal length with positive values."
+                ) from exc
 
         if (
-            not depths
-            or len(depths) != len(dims)
+            not depths_list
+            or len(depths_list) != len(dims_list)
             or any(
-                isinstance(d, bool) or not isinstance(d, int) or d <= 0 for d in depths
+                isinstance(d, bool) or not isinstance(d, Integral) or d <= 0
+                for d in depths_list
             )
             or any(
-                isinstance(c, bool) or not isinstance(c, int) or c <= 0 for c in dims
+                isinstance(c, bool) or not isinstance(c, Integral) or c <= 0
+                for c in dims_list
             )
         ):
             raise ValueError(
                 f"depths ({depths!r}) and dims ({dims!r}) must be non-empty integer lists of equal length with positive values."
             )
+
+        depths = [int(d) for d in depths_list]
+        dims = [int(c) for c in dims_list]
+        self.dim = len(self.in_shape)
+        self.depths = depths
+        self.dims = dims
 
         drop_path_rate = validate_drop_path_rate(drop_path_rate)
         dropout_rate = validate_dropout_rate(dropout_rate)
@@ -255,8 +257,13 @@ class ConvNeXtV2Base(BaseModel):
             LayerNormNd(dims[0], self.dim),
         )
 
-        # Stochastic depth decay rule
-        dp_rates = [x.item() for x in torch.linspace(0, drop_path_rate, sum(depths))]
+        # Stochastic depth decay rule (pure Python for meta-device compatibility)
+        total_blocks = sum(depths)
+        dp_rates = (
+            [drop_path_rate * idx / (total_blocks - 1) for idx in range(total_blocks)]
+            if total_blocks > 1
+            else [0.0]
+        )
 
         # Build stages
         self.stages = nn.ModuleList()
@@ -482,7 +489,7 @@ class ConvNeXtV2TinyPretrained(BaseModel):
         dropout_rate: float = 0.3,
         **kwargs,
     ):
-        super().__init__(in_shape, out_size)
+        super().__init__(in_shape, out_size, in_channels=kwargs.get("in_channels"))
 
         if len(self.in_shape) != 2:
             raise ValueError(
@@ -525,8 +532,9 @@ class ConvNeXtV2TinyPretrained(BaseModel):
 
         # Adapt input channels (3 -> 1)
         self._adapt_input_channels()
-        if hasattr(self.backbone, "num_features"):
-            in_features = int(self.backbone.num_features)
+        num_features = getattr(self.backbone, "num_features", None)
+        if isinstance(num_features, int) and not isinstance(num_features, bool):
+            in_features = num_features
         else:
             from wavedl.models._pretrained_utils import infer_backbone_features
 

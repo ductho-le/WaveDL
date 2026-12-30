@@ -33,7 +33,7 @@ Author: Ductho Le (ductho.le@outlook.com)
 import torch
 
 from wavedl.models._pretrained_utils import build_regression_head
-from wavedl.models.base import BaseModel
+from wavedl.models.base import BaseModel, validate_dropout_rate
 from wavedl.models.registry import register_model
 
 
@@ -69,18 +69,21 @@ class CaFormerBase(BaseModel):
         dropout_rate: float = 0.3,
         **kwargs,
     ):
-        super().__init__(in_shape, out_size)
+        super().__init__(in_shape, out_size, in_channels=kwargs.get("in_channels"))
 
-        if len(in_shape) != 2:
-            raise ValueError(f"CaFormer requires 2D input (H, W), got {len(in_shape)}D")
+        if len(self.in_shape) != 2:
+            raise ValueError(
+                f"CaFormer requires 2D input (H, W), got {len(self.in_shape)}D"
+            )
 
         min_size = 32
-        for i, s in enumerate(in_shape):
+        for i, s in enumerate(self.in_shape):
             if s < min_size:
                 raise ValueError(
                     f"CaFormer requires each spatial axis >= {min_size}, "
                     f"but axis {i} has size {s}."
                 )
+        dropout_rate = validate_dropout_rate(dropout_rate)
 
         self.pretrained = pretrained
         self.freeze_backbone = freeze_backbone
@@ -107,13 +110,17 @@ class CaFormerBase(BaseModel):
                 f"Failed to load CaFormer model '{model_name}': {e}"
             ) from e
 
-        # Adapt input channels (3 -> 1) before probing actual output width
+        # Adapt input channels (3 -> 1) before reading feature width
         self._adapt_input_channels()
-        from wavedl.models._pretrained_utils import infer_backbone_features
+        num_features = getattr(self.backbone, "num_features", None)
+        if isinstance(num_features, int) and not isinstance(num_features, bool):
+            in_features = num_features
+        else:
+            from wavedl.models._pretrained_utils import infer_backbone_features
 
-        in_features = infer_backbone_features(
-            self.backbone, self.in_shape, in_channels=1
-        )
+            in_features = infer_backbone_features(
+                self.backbone, self.in_shape, in_channels=1
+            )
 
         # Regression head
         self.head = build_regression_head(in_features, out_size, dropout_rate)

@@ -187,12 +187,97 @@ let yamlManuallyEdited = false;
 let tCheckpointManual = false;
 let tImportManual = false;
 let tPickleManual = false;
+let remoteSessionToken = "";
+
+function isRemoteAuthMode() {
+  const meta = document.querySelector('meta[name="wavedl-token"]');
+  return Boolean(meta && !meta.content);
+}
+
+function getSessionToken() {
+  const meta = document.querySelector('meta[name="wavedl-token"]');
+  if (meta && meta.content) return meta.content;
+  if (remoteSessionToken) return remoteSessionToken;
+  try {
+    const stored = sessionStorage.getItem("wavedl-token");
+    if (stored) {
+      remoteSessionToken = stored;
+      return stored;
+    }
+  } catch (_) {}
+  return "";
+}
+
+function openTokenModal(errMsg = "") {
+  const modal = document.getElementById("tokenModal");
+  const errEl = document.getElementById("tokenError");
+  const input = document.getElementById("remoteTokenInput");
+  if (!modal) return;
+  if (errEl) errEl.textContent = errMsg;
+  modal.classList.add("open");
+  if (input) {
+    input.value = "";
+    setTimeout(() => input.focus(), 0);
+  }
+}
+
+function closeTokenModal() {
+  const modal = document.getElementById("tokenModal");
+  if (modal) modal.classList.remove("open");
+}
+
+function handleAuthFailure(res) {
+  if (res && res.status === 403 && isRemoteAuthMode()) {
+    remoteSessionToken = "";
+    try {
+      sessionStorage.removeItem("wavedl-token");
+    } catch (_) {}
+    openTokenModal("Session token invalid or expired. Enter the token printed by wavedl-gui.");
+    return true;
+  }
+  return false;
+}
+
+async function submitRemoteToken() {
+  const input = document.getElementById("remoteTokenInput");
+  const errEl = document.getElementById("tokenError");
+  const btn = document.getElementById("tokenSubmitBtn");
+  const candidate = (input ? input.value : "").trim();
+  if (!candidate) {
+    if (errEl) errEl.textContent = "Please paste the session token from the server terminal.";
+    return;
+  }
+  if (btn) btn.disabled = true;
+  if (errEl) errEl.textContent = "";
+  try {
+    const res = await fetch("/api/info", {
+      headers: { "X-WaveDL-Token": candidate }
+    });
+    if (!res.ok) {
+      if (errEl) errEl.textContent = "Invalid session token. Check the terminal output of wavedl-gui.";
+      return;
+    }
+    remoteSessionToken = candidate;
+    try {
+      sessionStorage.setItem("wavedl-token", candidate);
+    } catch (_) {}
+    closeTokenModal();
+    showToast("Authenticated with remote session token");
+    loadConfigFromFile(true);
+    syncModelsFromServer();
+    checkTrainingStatus();
+  } catch (e) {
+    if (errEl) errEl.textContent = `Authentication check failed: ${e}`;
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
 
 function authHeaders(extra = {}) {
   const headers = Object.assign({}, extra);
-  const meta = document.querySelector('meta[name="wavedl-token"]');
-  if (meta && meta.content) {
-    headers["X-WaveDL-Token"] = meta.content;
+  const token = getSessionToken();
+  if (token) {
+    headers["X-WaveDL-Token"] = token;
   }
   return headers;
 }
@@ -239,7 +324,10 @@ function updateModelCountLabels() {
 async function syncModelsFromServer() {
   try {
     const res = await fetch("/api/models", { headers: authHeaders() });
-    if (!res.ok) return;
+    if (!res.ok) {
+      handleAuthFailure(res);
+      return;
+    }
     const data = await res.json();
     if (!Array.isArray(data.models) || data.models.length === 0) return;
     const existing = new Set(MODEL_CATALOG.map(m => m.name));
@@ -249,7 +337,7 @@ async function syncModelsFromServer() {
         MODEL_CATALOG.push({
           name: item.name,
           cat: "Registered",
-          dims: Array.isArray(item.dims) && item.dims.length ? item.dims : ["2D"],
+          dims: Array.isArray(item.dims) ? item.dims : [],
           note: item.supports_spatial_output ? "Registered dense 2D model" : "Registered model"
         });
         existing.add(item.name);
@@ -296,9 +384,13 @@ function init() {
   if (window.innerWidth <= 760) toggleConfigPane(false);
   goToStep(1);
   applyStateToDOM();
-  loadConfigFromFile(true);
-  syncModelsFromServer();
-  checkTrainingStatus();
+  if (isRemoteAuthMode() && !getSessionToken()) {
+    openTokenModal();
+  } else {
+    loadConfigFromFile(true);
+    syncModelsFromServer();
+    checkTrainingStatus();
+  }
 }
 
 function syncStep5DerivedDefaults() {
@@ -379,33 +471,54 @@ function useSuggestedCheckpoint() {
   syncStep5DerivedDefaults();
 }
 
+function clearStaleModelKwargs(prevModel, nextModel) {
+  if (
+    prevModel !== nextModel &&
+    Object.prototype.hasOwnProperty.call(extraConfigKeys, "model_kwargs")
+  ) {
+    delete extraConfigKeys.model_kwargs;
+    showToast("Cleared previous model_kwargs after switching model");
+  }
+}
+
 function applyPreset(name) {
+  const prevModel = state.model;
+  let presetMsg = "";
   if (name === "baseline") {
     Object.assign(state, {
       model: "cnn", pretrained: false, batch_size: 128, lr: 0.001,
       optimizer: "adamw", scheduler: "plateau", loss: "mse", precision: "bf16", compile: false, cv: 0
     });
-    showToast("Template applied: Standard Baseline (CNN)");
+    presetMsg = "Template applied: Standard Baseline (CNN)";
   } else if (name === "convnext") {
     Object.assign(state, {
       model: "convnext_v2_tiny", pretrained: false, batch_size: 64, lr: 0.0005,
       optimizer: "adamw", scheduler: "cosine", loss: "mse", precision: "bf16", compile: true, cv: 0
     });
-    showToast("Template applied: ConvNeXt V2 + Cosine");
+    presetMsg = "Template applied: ConvNeXt V2 + Cosine";
   } else if (name === "waveform1d") {
     Object.assign(state, {
       model: "tcn", pretrained: false, batch_size: 128, lr: 0.003,
       optimizer: "adamw", scheduler: "onecycle", loss: "mse", precision: "bf16", cv: 0
     });
-    showToast("Template applied: 1D Waveform (TCN)");
+    presetMsg = "Template applied: 1D Waveform (TCN)";
   } else if (name === "field2d") {
     Object.assign(state, {
       model: "unet_field", pretrained: false, batch_size: 32, lr: 0.001,
       optimizer: "adamw", scheduler: "cosine", loss: "mse", precision: "bf16", cv: 0
     });
-    showToast("Template applied: 2D Property Map (U-Net Field)");
+    presetMsg = "Template applied: 2D Property Map (U-Net Field)";
+  }
+  const clearedKwargs =
+    prevModel !== state.model &&
+    Object.prototype.hasOwnProperty.call(extraConfigKeys, "model_kwargs");
+  if (clearedKwargs) {
+    delete extraConfigKeys.model_kwargs;
   }
   applyStateToDOM();
+  if (presetMsg) {
+    showToast(clearedKwargs ? `${presetMsg} (cleared previous model_kwargs)` : presetMsg);
+  }
 }
 
 function setDimFilter(dim) {
@@ -477,18 +590,22 @@ function renderModelGrid() {
 }
 
 function chooseModel(name) {
+  const prevModel = state.model;
   state.model = name;
   document.getElementById("f_model").value = name;
   if (name.endsWith("_pretrained")) {
     state.pretrained = true;
     document.getElementById("f_pretrained").checked = true;
   }
+  clearStaleModelKwargs(prevModel, name);
   renderModelGrid();
   syncFromForm();
 }
 
 function onModelInput() {
+  const prevModel = state.model;
   state.model = document.getElementById("f_model").value.trim() || "cnn";
+  clearStaleModelKwargs(prevModel, state.model);
   renderModelGrid();
   syncFromForm();
 }
@@ -566,8 +683,19 @@ function setVal(id, val) {
 
 function onToggleCV(enabled) {
   state.cv = enabled ? Math.max(2, state.cv || 5) : 0;
+  document.getElementById("toggle_cv_enabled").checked = enabled;
   document.getElementById("f_cv").value = state.cv;
   updateConditionalFields();
+  syncFromForm();
+}
+
+function onCvBlur() {
+  if (!document.getElementById("toggle_cv_enabled").checked) return;
+  const input = document.getElementById("f_cv");
+  const rawCv = parseInt(input.value, 10);
+  const clamped = Number.isFinite(rawCv) ? Math.max(2, Math.min(100, rawCv)) : 5;
+  input.value = clamped;
+  state.cv = clamped;
   syncFromForm();
 }
 
@@ -601,9 +729,8 @@ function updateConditionalFields() {
   document.getElementById("wrap_step_size").style.display = sc === "step" ? "" : "none";
   document.getElementById("wrap_milestones").style.display = sc === "multistep" ? "" : "none";
 
-  const cvOn = state.cv >= 2;
-  document.getElementById("toggle_cv_enabled").checked = cvOn;
-  document.getElementById("cvDetailsBox").style.display = cvOn ? "" : "none";
+  const cvToggle = document.getElementById("toggle_cv_enabled");
+  document.getElementById("cvDetailsBox").style.display = cvToggle.checked ? "" : "none";
 
   const hasConstraints = (Array.isArray(state.constraint) && state.constraint.length > 0) || Boolean(state.constraint_file);
   const cToggle = document.getElementById("toggle_constraints_enabled");
@@ -713,6 +840,7 @@ function applyStateToDOM() {
     }
   });
 
+  document.getElementById("toggle_cv_enabled").checked = Number(state.cv) >= 2;
   clearTimeout(pathCheckTimer);
   const generation = ++pathCheckGeneration;
   dataFileCheck = { checked: false, exists: false, is_file: false, size_mb: null };
@@ -764,9 +892,8 @@ function readDOMToState() {
   state.milestones = getStr("f_milestones");
 
   if (document.getElementById("toggle_cv_enabled").checked) {
-    const rawCv = getInt("f_cv", 5);
-    state.cv = Math.max(2, rawCv);
-    if (rawCv < 2) document.getElementById("f_cv").value = state.cv;
+    const rawCv = getInt("f_cv", NaN);
+    state.cv = Number.isFinite(rawCv) ? rawCv : 0;
   } else {
     state.cv = 0;
   }
@@ -950,15 +1077,28 @@ function renderYamlPreview() {
   };
   const isPlainObj = (v) => Boolean(v) && typeof v === "object" && !Array.isArray(v);
   const isEmptyVal = (v) => v === undefined || v === null || v === "" || (Array.isArray(v) && v.length === 0) || (isPlainObj(v) && Object.keys(v).length === 0);
-  const fmtVal = (v) => Array.isArray(v) ? `[${v.map(fmtScalar).join(", ")}]` : fmtScalar(v);
+  const fmtKey = (k) => {
+    const s = String(k);
+    const reserved = /^(true|false|yes|no|on|off|y|n|null|none|nan|\.nan|inf|\.inf|\+\.inf|-\.inf)$/i.test(s);
+    return !reserved && /^[a-zA-Z_][a-zA-Z0-9_-]*$/.test(s) ? s : JSON.stringify(s);
+  };
+  const fmtFlow = (v) => {
+    if (Array.isArray(v)) return `[${v.map(fmtFlow).join(", ")}]`;
+    if (isPlainObj(v)) {
+      return `{${Object.entries(v).map(([sk, sv]) => `${fmtKey(sk)}: ${fmtFlow(sv)}`).join(", ")}}`;
+    }
+    return fmtScalar(v);
+  };
+  const fmtVal = (v) => Array.isArray(v) ? `[${v.map(fmtFlow).join(", ")}]` : fmtScalar(v);
   const fmtEntry = (key, val, indent = 0) => {
     const pad = " ".repeat(indent);
+    const k = fmtKey(key);
     if (isPlainObj(val)) {
       const entries = Object.entries(val);
-      if (entries.length === 0) return `${pad}${key}: {}`;
-      return `${pad}${key}:\n` + entries.map(([sk, sv]) => fmtEntry(sk, sv, indent + 2)).join("\n");
+      if (entries.length === 0) return `${pad}${k}: {}`;
+      return `${pad}${k}:\n` + entries.map(([sk, sv]) => fmtEntry(sk, sv, indent + 2)).join("\n");
     }
-    return `${pad}${key}: ${fmtVal(val)}`;
+    return `${pad}${k}: ${fmtVal(val)}`;
   };
 
   const groups = [
@@ -1097,6 +1237,7 @@ async function loadConfigFromFile(silent = false) {
     const res = await fetch(`/api/config?path=${encodeURIComponent(path)}`, {
       headers: authHeaders()
     });
+    if (handleAuthFailure(res)) return;
     const data = await res.json();
     if (!res.ok) {
       if (!silent) showToast(data.error || "Could not load config", true);
@@ -1118,6 +1259,7 @@ async function saveConfigToFile() {
       headers: postHeaders(),
       body: JSON.stringify({ path, raw_yaml: rawYaml })
     });
+    if (handleAuthFailure(res)) return false;
     const data = await res.json();
     if (!res.ok) {
       showToast(data.error || "Failed to save config", true);
@@ -1139,6 +1281,7 @@ async function applyYamlToForm() {
       headers: postHeaders(),
       body: JSON.stringify({ raw_yaml: rawYaml })
     });
+    if (handleAuthFailure(res)) return;
     if (res.status === 404) {
       const saved = await saveConfigToFile();
       if (saved) await loadConfigFromFile(true);
@@ -1228,6 +1371,12 @@ function validateTrainingConfig(cfg) {
       return "minmax target_scaling requires valid target_range bounds (MIN < MAX).";
     }
   }
+  const cvToggleOn = Boolean(document.getElementById("toggle_cv_enabled")?.checked);
+  if ((cvToggleOn && !yamlManuallyEdited) || Number(cfg.cv) === 1 || Number(cfg.cv) < 0) {
+    if (!Number.isInteger(Number(cfg.cv)) || Number(cfg.cv) < 2) {
+      return "K-fold cross-validation (--cv) requires an integer >= 2 folds.";
+    }
+  }
   if (Number(cfg.cv) >= 2) {
     if (cfg.resume) {
       return "K-fold cross-validation (--cv) cannot be combined with --resume.";
@@ -1274,6 +1423,7 @@ async function startTraining() {
         headers: postHeaders(),
         body: JSON.stringify({ raw_yaml: rawYaml })
       });
+      if (handleAuthFailure(parseRes)) return;
       const parseData = await parseRes.json();
       if (!parseRes.ok) {
         showToast(parseData.error || "Invalid YAML in editor", true);
@@ -1306,6 +1456,7 @@ async function startTraining() {
         num_gpus: Number.isFinite(gpus) && gpus > 0 ? gpus : null
       })
     });
+    if (handleAuthFailure(res)) return;
     const data = await res.json();
     if (!res.ok) {
       showToast(data.error || "Failed to start training", true);
@@ -1348,12 +1499,36 @@ async function startTest(mode) {
   if (document.getElementById("t_no_denorm").checked) {
     payload.no_denorm = true;
   }
+  const parseStrictPosInt = (raw, label) => {
+    if (!/^\d+$/.test(raw)) {
+      showToast(`${label} must be a positive integer.`, true);
+      return null;
+    }
+    const n = parseInt(raw, 10);
+    if (!Number.isFinite(n) || n < 1) {
+      showToast(`${label} must be a positive integer.`, true);
+      return null;
+    }
+    return n;
+  };
   const rawIc = val("t_input_channels");
-  if (rawIc) payload.input_channels = parseInt(rawIc, 10);
+  if (rawIc) {
+    const ic = parseStrictPosInt(rawIc, "Input channels");
+    if (ic === null) return;
+    payload.input_channels = ic;
+  }
   const rawBs = val("t_batch_size");
-  if (rawBs) payload.batch_size = parseInt(rawBs, 10);
+  if (rawBs) {
+    const bs = parseStrictPosInt(rawBs, "Batch size");
+    if (bs === null) return;
+    payload.batch_size = bs;
+  }
   const rawOpset = val("t_export_opset");
-  if (rawOpset) payload.export_opset = parseInt(rawOpset, 10);
+  if (rawOpset) {
+    const opset = parseStrictPosInt(rawOpset, "ONNX opset");
+    if (opset === null) return;
+    payload.export_opset = opset;
+  }
   const fmt = val("t_plot_format");
   if (fmt) payload.plot_format = fmt;
   const inKey = val("t_input_key");
@@ -1368,6 +1543,7 @@ async function startTest(mode) {
       headers: postHeaders(),
       body: JSON.stringify(payload)
     });
+    if (handleAuthFailure(res)) return;
     const data = await res.json();
     if (!res.ok) {
       showToast(data.error || `Failed to start ${mode}`, true);
@@ -1392,11 +1568,21 @@ async function stopTraining() {
   stopLabel.textContent = "Stopping…";
   showToast("Sending interrupt signal (allowing graceful checkpoint save)...");
   try {
-    await fetch("/api/train/stop", {
+    const res = await fetch("/api/train/stop", {
       method: "POST",
       headers: postHeaders(),
       body: "{}"
     });
+    if (handleAuthFailure(res)) return;
+    if (!res.ok) {
+      let errMsg = `Failed to stop job (HTTP ${res.status})`;
+      try {
+        const data = await res.json();
+        if (data && data.error) errMsg = data.error;
+      } catch (_) {}
+      showToast(errMsg, true);
+      return;
+    }
     checkTrainingStatus();
   } catch (e) {
     showToast(`Failed to stop: ${e}`, true);
@@ -1420,6 +1606,7 @@ async function checkTrainingStatus() {
       headers: authHeaders()
     });
     if (!res.ok) {
+      if (handleAuthFailure(res)) return;
       if (wasJobRunning) pollTimer = setTimeout(checkTrainingStatus, 1500);
       return;
     }
@@ -1549,6 +1736,10 @@ async function fetchBrowse(dir, silentOnError = false) {
     const res = await fetch(`/api/browse?dir=${encodeURIComponent(dir)}`, {
       headers: authHeaders()
     });
+    if (handleAuthFailure(res)) {
+      closeBrowser();
+      return false;
+    }
     const data = await res.json();
     if (!res.ok) {
       if (!silentOnError) showToast(data.error || "Failed to browse directory", true);
@@ -1634,11 +1825,18 @@ function pickFile(path) {
 
 function chooseCurrentDir() {
   if (browserTargetInput && currentBrowseDir) {
-    const sep = currentBrowseDir.includes("\\") ? "\\" : "/";
+    const isWin = currentBrowseDir.includes("\\");
+    const sep = isWin ? "\\" : "/";
     const prefix = workspaceRootDir.replace(/[\\/]+$/, "") + sep;
-    const rel = currentBrowseDir.startsWith(prefix)
+    const matchesPrefix = isWin
+      ? currentBrowseDir.toLowerCase().startsWith(prefix.toLowerCase())
+      : currentBrowseDir.startsWith(prefix);
+    const matchesRoot = isWin
+      ? currentBrowseDir.toLowerCase() === workspaceRootDir.toLowerCase()
+      : currentBrowseDir === workspaceRootDir;
+    const rel = matchesPrefix
       ? currentBrowseDir.slice(prefix.length)
-      : (currentBrowseDir === workspaceRootDir ? "." : currentBrowseDir);
+      : (matchesRoot ? "." : currentBrowseDir);
     document.getElementById(browserTargetInput).value = rel;
     if (browserTargetInput === "t_checkpoint") tCheckpointManual = true;
     else if (browserTargetInput === "f_output_dir") onOutputDirChange();

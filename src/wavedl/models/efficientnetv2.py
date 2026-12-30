@@ -25,6 +25,7 @@ References:
 Author: Ductho Le (ductho.le@outlook.com)
 """
 
+from numbers import Integral
 from typing import Any
 
 import torch
@@ -50,7 +51,8 @@ except ImportError:
     EfficientNet_V2_L_Weights = None
     EFFICIENTNETV2_AVAILABLE = False
 
-from wavedl.models.base import BaseModel
+from wavedl.models._pretrained_utils import make_batchnorm_singleton_safe
+from wavedl.models.base import BaseModel, validate_dropout_rate
 from wavedl.models.registry import register_model
 
 
@@ -96,7 +98,7 @@ class EfficientNetV2Base(BaseModel):
             freeze_backbone: Freeze backbone for fine-tuning (default: False)
             regression_hidden: Hidden units in regression head (default: 512)
         """
-        super().__init__(in_shape, out_size)
+        super().__init__(in_shape, out_size, in_channels=kwargs.get("in_channels"))
 
         if not EFFICIENTNETV2_AVAILABLE:
             raise ImportError(
@@ -104,9 +106,9 @@ class EfficientNetV2Base(BaseModel):
                 "Install with: pip install torchvision>=0.13"
             )
 
-        if len(in_shape) != 2:
+        if len(self.in_shape) != 2:
             raise ValueError(
-                f"EfficientNetV2 requires 2D input (H, W), got {len(in_shape)}D. "
+                f"EfficientNetV2 requires 2D input (H, W), got {len(self.in_shape)}D. "
                 "For 1D data, use TCN. For 3D data, use ResNet3D."
             )
 
@@ -119,12 +121,14 @@ class EfficientNetV2Base(BaseModel):
                 )
         if (
             isinstance(regression_hidden, bool)
-            or not isinstance(regression_hidden, int)
+            or not isinstance(regression_hidden, (int, Integral))
             or regression_hidden <= 0
         ):
             raise ValueError(
                 f"regression_hidden must be a positive integer, got {regression_hidden!r}"
             )
+        regression_hidden = int(regression_hidden)
+        dropout_rate = validate_dropout_rate(dropout_rate)
 
         self.pretrained = pretrained
         self.dropout_rate = dropout_rate
@@ -132,7 +136,7 @@ class EfficientNetV2Base(BaseModel):
         self.regression_hidden = regression_hidden
 
         # Load pretrained backbone
-        weights = weights_class.IMAGENET1K_V1 if pretrained else None
+        weights = weights_class.DEFAULT if pretrained else None
         self.backbone = model_fn(weights=weights)
 
         # Get classifier input features (before the final classification layer)
@@ -150,6 +154,7 @@ class EfficientNetV2Base(BaseModel):
 
         # Adapt first conv for single-channel input (3× memory savings vs expand)
         self._adapt_input_channels()
+        make_batchnorm_singleton_safe(self.backbone)
 
         # Optionally freeze backbone for fine-tuning (after adaptation so new conv is frozen too)
         if freeze_backbone:

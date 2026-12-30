@@ -13,9 +13,8 @@ video models adapted for regression tasks.
     - Custom regression head for parameter estimation
 
 **Variants**:
-    - resnet3d_18: Lightweight (33M params)
-    - resnet3d_34: Medium depth
-    - resnet3d_50: Higher capacity with bottleneck blocks
+    - resnet3d_18: Pure 3D ResNet-18 (~33.2M backbone params)
+    - mc3_18: Mixed 3D/2D convolution ResNet-18 (~11.5M backbone params)
 
 **Use Cases**:
     - C-scan volume analysis (ultrasonic NDT)
@@ -36,6 +35,7 @@ References:
 Author: Ductho Le (ductho.le@outlook.com)
 """
 
+from numbers import Integral
 from typing import Any
 
 import torch
@@ -58,7 +58,8 @@ except ImportError:
     MC3_18_Weights = None
     RESNET3D_AVAILABLE = False
 
-from wavedl.models.base import BaseModel
+from wavedl.models._pretrained_utils import make_batchnorm_singleton_safe
+from wavedl.models.base import BaseModel, validate_dropout_rate
 from wavedl.models.registry import register_model
 
 
@@ -99,7 +100,7 @@ class ResNet3DBase(BaseModel):
             freeze_backbone: Freeze backbone for fine-tuning (default: False)
             regression_hidden: Hidden units in regression head (default: 512)
         """
-        super().__init__(in_shape, out_size)
+        super().__init__(in_shape, out_size, in_channels=kwargs.get("in_channels"))
 
         if not RESNET3D_AVAILABLE:
             raise ImportError(
@@ -107,9 +108,9 @@ class ResNet3DBase(BaseModel):
                 "Install with: pip install torchvision>=0.12"
             )
 
-        if len(in_shape) != 3:
+        if len(self.in_shape) != 3:
             raise ValueError(
-                f"ResNet3D requires 3D input (D, H, W), got {len(in_shape)}D. "
+                f"ResNet3D requires 3D input (D, H, W), got {len(self.in_shape)}D. "
                 "For 1D data, use TCN. For 2D data, use standard ResNet."
             )
 
@@ -122,12 +123,14 @@ class ResNet3DBase(BaseModel):
                 )
         if (
             isinstance(regression_hidden, bool)
-            or not isinstance(regression_hidden, int)
+            or not isinstance(regression_hidden, (int, Integral))
             or regression_hidden <= 0
         ):
             raise ValueError(
                 f"regression_hidden must be a positive integer, got {regression_hidden!r}"
             )
+        regression_hidden = int(regression_hidden)
+        dropout_rate = validate_dropout_rate(dropout_rate)
 
         self.pretrained = pretrained
         self.dropout_rate = dropout_rate
@@ -155,12 +158,13 @@ class ResNet3DBase(BaseModel):
 
         # Adapt before freezing so the replacement stem is frozen too.
         self._adapt_stem_for_single_channel()
+        make_batchnorm_singleton_safe(self.backbone)
 
         if freeze_backbone:
             self._freeze_backbone()
 
     def _adapt_stem_for_single_channel(self):
-        """Modify stem conv to accept 1 channel, averaging pretrained RGB weights."""
+        """Modify stem conv to accept 1 channel, summing pretrained RGB weights."""
         from wavedl.models._pretrained_utils import adapt_first_conv_for_single_channel
 
         adapt_first_conv_for_single_channel(

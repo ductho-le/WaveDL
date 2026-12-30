@@ -44,3 +44,31 @@ def test_local_check_configures_rendezvous_before_launch(
     assert kwargs["env"].get("GLOO_SOCKET_IFNAME") == (
         "lo0" if platform == "darwin" else None
     )
+
+
+def test_rank_worker_forces_gloo_without_mpi_env(monkeypatch, tmp_path):
+    """CPU torchrun must select Gloo on MPI-compiled PyTorch when MPI env vars are absent."""
+    helpers = runpy.run_path(
+        str(Path(__file__).parents[1] / "tools/check_distributed.py")
+    )
+    for var in ("OMPI_COMM_WORLD_SIZE", "PMI_SIZE", "PMIX_RANK"):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setenv("RANK", "0")
+    monkeypatch.setattr(
+        helpers["sys"],
+        "argv",
+        ["check_distributed", "--work-dir", str(tmp_path / "work")],
+    )
+    captured_kwargs = {}
+
+    def fake_accelerator(*args, **kwargs):
+        captured_kwargs.update(kwargs)
+        raise RuntimeError("stop-after-init")
+
+    monkeypatch.setitem(helpers["main"].__globals__, "Accelerator", fake_accelerator)
+    with pytest.raises(RuntimeError, match="stop-after-init"):
+        helpers["main"]()
+
+    handlers = captured_kwargs.get("kwargs_handlers") or []
+    assert len(handlers) == 1
+    assert handlers[0].backend == "gloo"

@@ -310,3 +310,369 @@ def test_vit_default_config_resnet_in_channels_and_maxvit_native_size():
     assert ViTBase.get_default_config()["pad_if_needed"] is False
     assert ResNet18((32, 32), 2, pretrained=False).in_channels == 1
     assert MaxViTBase._get_native_size("maxvit_tiny_tf_384.in1k") == 384
+
+
+def test_compute_num_groups_and_inversionnet_dynamic_tiny_grid():
+    """compute_num_groups keeps >= 2 channels/group (C > 1) so InversionNet GN never collapses."""
+    from wavedl.models.base import compute_num_groups
+
+    assert compute_num_groups(1) == 1
+    assert compute_num_groups(2) == 1
+    assert compute_num_groups(7) == 1
+    assert compute_num_groups(32) == 16
+    assert compute_num_groups(48) == 16
+    assert compute_num_groups(64) == 32
+
+    model = build_model(
+        "inversionnet",
+        in_shape=(64, 64),
+        out_size=2,
+        out_shape=(2, 16, 16),
+        norm="gn",
+    )
+    for training in (True, False):
+        model.train(training)
+        for batch_size in (1, 2):
+            x = torch.randn(batch_size, 1, 2, 2, requires_grad=training)
+            out = model(x)
+            assert out.shape == (batch_size, 2, 16, 16)
+            assert torch.isfinite(out).all()
+            assert out.abs().max().item() > 0
+            if training:
+                out.square().mean().backward()
+                assert x.grad is not None and torch.isfinite(x.grad).all()
+                assert x.grad.abs().max().item() < 1e4
+                model.zero_grad(set_to_none=True)
+
+
+def test_s4d_zero_prefix_pulse_amplitude_zoh_and_legacy_v1_checkpoint():
+    """S4D v2 stabilizes zero-prefix waveforms, uses ZOH B_bar & per-channel dt, and loads v1."""
+    import math
+
+    from wavedl.models.s4d import S4D, S4DKernel
+
+    torch.manual_seed(0)
+    length = 1024
+    model = S4D(in_shape=(length,), out_size=3)
+
+    # Layer-0 must preserve input amplitude rather than collapsing to sign(x)
+    h_small = model.layers[0].norm(
+        model.input_proj(torch.full((1, 1, 1), 0.5)).permute(0, 2, 1)
+    )
+    h_large = model.layers[0].norm(
+        model.input_proj(torch.full((1, 1, 1), 100.0)).permute(0, 2, 1)
+    )
+    assert (h_small - h_large).abs().max().item() > 0.5
+
+    # Realistic 30%-zero pre-arrival wave pulse must produce bounded gradients
+    t = torch.linspace(0, 1, length)
+    pulse = torch.zeros(length)
+    mask = t >= 0.3
+    pulse[mask] = torch.exp(-(((t[mask] - 0.5) / 0.08) ** 2)) * torch.sin(
+        2 * math.pi * 20 * (t[mask] - 0.3)
+    )
+    x_pulse = pulse.view(1, 1, length).expand(2, 1, length).clone()
+    out = model(x_pulse)
+    out.square().mean().backward()
+    max_grad = max(
+        p.grad.abs().max().item() for p in model.parameters() if p.grad is not None
+    )
+    assert torch.isfinite(out).all()
+    assert max_grad < 1e3
+
+    # ZOH B_bar keeps kernel L1 norm bounded and uses per-channel log_dt
+    k0 = model.layers[0].kernel
+    assert int(k0.s4d_version.item()) == 2
+    assert k0.log_dt.shape == (model.d_model, 1)
+    assert k0(2048).abs().sum(dim=-1).max().item() < 5.0
+
+    # Legacy v1 checkpoint (absent s4d_version, (d_model, d_state) log_dt) loads strictly
+    kern = S4DKernel(d_model=8, d_state=4)
+    legacy_log_dt = torch.randn(8, 4) * 0.5 - 4.0
+    legacy_sd = {
+        "log_dt": legacy_log_dt,
+        "A_real": -0.5 * torch.ones(4),
+        "A_imag": math.pi * torch.arange(4, dtype=torch.float32),
+        "C_real": torch.randn(8, 4) * 0.02,
+        "C_imag": torch.randn(8, 4) * 0.02,
+    }
+    kern.load_state_dict(legacy_sd, strict=True)
+    assert kern._legacy_v1 is True
+    assert int(kern.s4d_version.item()) == 1
+    assert kern.log_dt.shape == (8, 4)
+    k_legacy = kern(16)
+    assert k_legacy.shape == (8, 16) and torch.isfinite(k_legacy).all()
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA unavailable")
+@pytest.mark.parametrize("amp_dtype", [torch.float32, torch.bfloat16, torch.float16])
+def test_s4d_cuda_amp_waveforms_no_nans(amp_dtype):
+    """S4D must stay finite under FP32/BF16/FP16 AMP on pulses, sines, and noise."""
+    import math
+
+    from wavedl.models.s4d import S4D
+
+    length = 1024
+    t = torch.linspace(0, 1, length, device="cuda")
+    pulse = torch.zeros(length, device="cuda")
+    mask = t >= 0.3
+    pulse[mask] = torch.exp(-(((t[mask] - 0.5) / 0.08) ** 2)) * torch.sin(
+        2 * math.pi * 20 * (t[mask] - 0.3)
+    )
+    inputs = [
+        pulse.view(1, 1, length).expand(2, 1, length).clone(),
+        torch.sin(torch.linspace(0, 4 * math.pi, length, device="cuda"))
+        .view(1, 1, length)
+        .expand(2, 1, length)
+        .clone(),
+        torch.randn(2, 1, length, device="cuda"),
+    ]
+    for x in inputs:
+        torch.manual_seed(0)
+        model = S4D(in_shape=(length,), out_size=3).cuda()
+        with torch.amp.autocast(
+            "cuda", dtype=amp_dtype, enabled=(amp_dtype != torch.float32)
+        ):
+            out = model(x)
+            loss = out.square().mean()
+        loss.backward()
+        assert torch.isfinite(out).all()
+        assert all(
+            p.grad is not None and torch.isfinite(p.grad).all()
+            for p in model.parameters()
+            if p.requires_grad
+        )
+
+
+@pytest.mark.parametrize(
+    "model_name,in_shape,extra",
+    [
+        ("cnn", (32, 32), {}),
+        ("resnet18", (16, 16), {}),
+        ("resnet18_pretrained", (32, 32), {"pretrained": False}),
+        ("densenet121", (32, 32), {}),
+        ("densenet121_pretrained", (32, 32), {"pretrained": False}),
+        ("efficientnet_b0", (32, 32), {"pretrained": False}),
+        ("efficientnet_v2_s", (32, 32), {"pretrained": False}),
+        ("mobilenet_v3_small", (32, 32), {"pretrained": False}),
+        ("regnet_y_400mf", (32, 32), {"pretrained": False}),
+        ("resnet3d_18", (4, 16, 16), {"pretrained": False}),
+        ("unet_regression", (16, 16), {"base_channels": 4, "depth": 2}),
+        ("unet_field", (16, 16), {"base_channels": 4, "depth": 2}),
+        ("caformer_s18", (32, 32), {"pretrained": False}),
+        ("efficientvit_b1", (32, 32), {"pretrained": False}),
+        ("fastvit_t8", (32, 32), {"pretrained": False}),
+        ("maxvit_tiny", (64, 64), {"pretrained": False}),
+    ],
+)
+@pytest.mark.parametrize("bad_dropout", [1.0, -0.1, float("nan"), True, False])
+def test_models_reject_invalid_dropout_rate(model_name, in_shape, extra, bad_dropout):
+    with pytest.raises(ValueError, match="dropout_rate"):
+        build_model(
+            model_name,
+            in_shape=in_shape,
+            out_size=2,
+            dropout_rate=bad_dropout,
+            **extra,
+        )
+
+
+@pytest.mark.parametrize(
+    "model_name,in_shape,extra",
+    [
+        ("resnet18_pretrained", (16, 16), {"pretrained": False}),
+        ("densenet121", (29, 29), {"block_config": [2, 2, 2, 2], "growth_rate": 8}),
+        ("densenet121_pretrained", (29, 29), {"pretrained": False}),
+        ("efficientnet_b0", (16, 16), {"pretrained": False}),
+        ("efficientnet_v2_s", (16, 16), {"pretrained": False}),
+        ("mobilenet_v3_small", (16, 16), {"pretrained": False}),
+        ("regnet_y_400mf", (16, 16), {"pretrained": False}),
+        ("resnet3d_18", (4, 8, 8), {"pretrained": False}),
+        ("efficientvit_b1", (16, 16), {"pretrained": False}),
+        ("fastvit_t8", (16, 16), {"pretrained": False}),
+    ],
+)
+def test_batchnorm_models_support_batch_size_one_at_min_size(
+    model_name, in_shape, extra
+):
+    """Singleton-safe BatchNorm prevents B=1 training crashes at declared min_size."""
+    model = build_model(model_name, in_shape=in_shape, out_size=2, **extra).train()
+    x = torch.randn(1, 1, *in_shape, requires_grad=True)
+    out = model(x)
+    assert out.shape == (1, 2)
+    assert torch.isfinite(out).all()
+    out.square().mean().backward()
+    assert x.grad is not None and torch.isfinite(x.grad).all()
+
+
+@pytest.mark.parametrize(
+    "grn_cls,shape,to_last,to_first",
+    [
+        (GRN1d, (2, 8, 16), (0, 2, 1), (0, 2, 1)),
+        (GRN2d, (2, 8, 6, 7), (0, 2, 3, 1), (0, 3, 1, 2)),
+        (GRN3d, (2, 8, 4, 5, 6), (0, 2, 3, 4, 1), (0, 4, 1, 2, 3)),
+    ],
+)
+def test_grn_channels_last_matches_channels_first_and_state_dict(
+    grn_cls, shape, to_last, to_first
+):
+    g_first = grn_cls(8, channels_last=False)
+    g_last = grn_cls(8, channels_last=True)
+    with torch.no_grad():
+        g_first.gamma.normal_(0, 0.5)
+        g_first.beta.normal_(0, 0.5)
+    g_last.load_state_dict(g_first.state_dict())
+    x = torch.randn(*shape)
+    y_first = g_first(x)
+    y_last = g_last(x.permute(*to_last)).permute(*to_first)
+    torch.testing.assert_close(y_first, y_last, atol=1e-6, rtol=1e-6)
+
+
+def test_unireplknet_1d_explicit_kernels_and_3d_warning():
+    explicit = build_model(
+        "unireplknet_tiny",
+        in_shape=(64,),
+        out_size=2,
+        depths=[1, 1, 1, 1],
+        dims=[8, 8, 8, 8],
+        kernel_sizes=[3, 3, 3, 3],
+    )
+    assert explicit.kernel_sizes == [3, 3, 3, 3]
+    default_1d = build_model(
+        "unireplknet_tiny",
+        in_shape=(64,),
+        out_size=2,
+        depths=[1, 1, 1, 1],
+        dims=[8, 8, 8, 8],
+    )
+    assert default_1d.kernel_sizes == [61, 57, 33, 25]
+
+    with pytest.warns(UserWarning, match="3D UniRepLKNet"):
+        build_model(
+            "unireplknet_tiny",
+            in_shape=(32, 32, 32),
+            out_size=2,
+            depths=[1, 1, 1, 1],
+            dims=[4, 4, 4, 4],
+        )
+
+
+def test_maxvit_warning_and_efficientvit_m1_target_size():
+    import warnings
+
+    with pytest.warns(UserWarning, match="quadratically"):
+        mv = build_model(
+            "maxvit_tiny", in_shape=(256, 256), out_size=2, pretrained=False
+        )
+    assert mv._target_size == (448, 448)
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        ev_native = build_model(
+            "efficientvit_m1", in_shape=(224, 224), out_size=2, pretrained=False
+        )
+    assert ev_native._target_size == (224, 224)
+    assert not any("interpolated" in str(w.message) for w in caught)
+
+    with pytest.warns(UserWarning, match="interpolated"):
+        ev_small = build_model(
+            "efficientvit_m1", in_shape=(128, 128), out_size=2, pretrained=False
+        )
+    assert ev_small._target_size == (224, 224)
+
+
+def test_models_support_meta_device_instantiation():
+    with torch.device("meta"):
+        for name, shape in [
+            ("convnext_tiny", (32, 32)),
+            ("convnext_v2_tiny", (32, 32)),
+            ("unireplknet_tiny", (32, 32)),
+            ("mamba_1d", (64,)),
+            ("s4d_small", (64,)),
+        ]:
+            model = build_model(name, in_shape=shape, out_size=2)
+            assert next(model.parameters()).device.type == "meta"
+
+
+def test_adapt_input_channels_multichannel_symmetry_and_moduledict():
+    from wavedl.models._pretrained_utils import adapt_first_conv_for_single_channel
+
+    conv3 = nn.Conv2d(3, 6, kernel_size=3, padding=1)
+    x1 = torch.randn(2, 1, 8, 8)
+    expected = conv3(x1.repeat(1, 3, 1, 1))
+    for new_c in (1, 2, 4, 5):
+        adapted = adapt_input_channels(conv3, new_in_channels=new_c, pretrained=True)
+        torch.testing.assert_close(
+            adapted(x1.repeat(1, new_c, 1, 1)), expected, atol=1e-5, rtol=1e-5
+        )
+
+    container = nn.ModuleDict({"0": nn.Conv2d(3, 4, kernel_size=3, padding=1)})
+    adapt_first_conv_for_single_channel(container, "0", pretrained=True)
+    assert container["0"].in_channels == 1
+
+
+def test_generator_in_shape_numpy_ints_and_vit_inf_mlp_ratio():
+    import numpy as np
+
+    cnn = build_model(
+        "cnn",
+        in_shape=(s for s in (32, 32)),
+        out_size=np.int64(2),
+        base_channels=np.int64(8),
+    )
+    assert cnn.in_shape == (32, 32)
+    tcn = build_model(
+        "tcn_small",
+        in_shape=(64,),
+        out_size=2,
+        num_channels=(c for c in (16, 32)),
+    )
+    assert tcn.num_channels == [16, 32]
+    with pytest.raises(ValueError, match="mlp_ratio"):
+        build_model("vit_tiny", in_shape=(32, 32), out_size=2, mlp_ratio=float("inf"))
+
+
+def test_s4d_v2_onnx_export_opset17_and_ort_parity(tmp_path):
+    """S4D v2 ZOH kernel must export cleanly to ONNX opset 17 and match PyTorch."""
+    pytest.importorskip("onnx")
+    ort = pytest.importorskip("onnxruntime")
+
+    from wavedl.test import export_to_onnx
+
+    torch.manual_seed(0)
+    model = build_model(
+        "s4d_small", in_shape=(64,), out_size=3, n_layers=2, d_model=16, d_state=8
+    ).eval()
+    sample = torch.randn(2, 1, 64)
+    onnx_path = tmp_path / "s4d_v2.onnx"
+
+    assert export_to_onnx(
+        model=model,
+        sample_input=sample[:1],
+        output_path=str(onnx_path),
+        model_name="s4d_small",
+        opset_version=17,
+        validate=True,
+    )
+    session = ort.InferenceSession(str(onnx_path), providers=["CPUExecutionProvider"])
+    ort_out = session.run(None, {"input": sample.numpy()})[0]
+    with torch.no_grad():
+        torch_out = model(sample).numpy()
+    torch.testing.assert_close(
+        torch.from_numpy(ort_out),
+        torch.from_numpy(torch_out),
+        atol=1e-4,
+        rtol=1e-4,
+    )
+
+
+def test_singleton_safe_bn_track_running_stats_false_does_not_force_eval_stats():
+    from wavedl.models._pretrained_utils import SingletonSafeBatchNorm2d
+
+    bn = SingletonSafeBatchNorm2d(4, track_running_stats=False).train()
+    # Non-singleton works normally; singleton falls through to PyTorch's normal check
+    # instead of raising "running_mean must be defined in evaluation mode".
+    assert torch.isfinite(bn(torch.randn(1, 4, 2, 2))).all()
+    with pytest.raises(ValueError, match="Expected more than 1 value per channel"):
+        bn(torch.randn(1, 4, 1, 1))

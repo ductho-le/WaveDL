@@ -317,6 +317,10 @@
   .modal-backdrop { display: none; position: fixed; inset: 0; z-index: 100; align-items: center; justify-content: center; padding: 16px; background: var(--overlay); backdrop-filter: blur(2px); }
   .modal-backdrop.open { display: flex; }
   .modal { display: flex; flex-direction: column; width: min(680px, 100%); max-height: 80vh; overflow: hidden; border: 1px solid var(--border); border-radius: 10px; background: var(--surface); box-shadow: var(--shadow-modal); }
+  .modal.modal-sm { width: min(440px, 100%); }
+  .token-modal-body { padding: 16px; }
+  .token-error { min-height: 18px; margin-bottom: 10px; color: var(--danger); font-size: 12px; }
+  .token-actions { display: flex; justify-content: flex-end; gap: 8px; }
   .modal-header { display: flex; align-items: center; justify-content: space-between; padding: 14px 16px; border-bottom: 1px solid var(--border); font-size: 14px; font-weight: 600; }
   .modal-path { display: flex; align-items: center; gap: 8px; padding: 10px 12px; border-bottom: 1px solid var(--border); background: var(--hover); font: 12px var(--mono); }
   .file-list { overflow-y: auto; padding: 8px; min-height: 120px; }

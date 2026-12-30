@@ -13,8 +13,8 @@ Author: Ductho Le (ductho.le@outlook.com)
 
 import contextlib
 import copy
-import math
 from numbers import Integral
+from typing import TYPE_CHECKING, cast
 
 import torch
 import torch.nn as nn
@@ -55,7 +55,14 @@ def get_pool_layer(dim: int) -> type[nn.Module]:
 # =============================================================================
 
 
-def _global_response_norm(x, gamma, beta, spatial_dims, eps):
+def _global_response_norm(
+    x: torch.Tensor,
+    gamma: torch.Tensor,
+    beta: torch.Tensor,
+    spatial_dims: tuple[int, ...],
+    eps: float,
+    channel_dim: int = 1,
+) -> torch.Tensor:
     # Half-precision L2 norms can overflow even when every activation and the
     # final normalized response are representable. Keep the reduction and
     # modulation in float32, then cast back to x.dtype to preserve AMP dtype.
@@ -64,7 +71,7 @@ def _global_response_norm(x, gamma, beta, spatial_dims, eps):
     gamma_w = gamma.to(dtype=work.dtype)
     beta_w = beta.to(dtype=work.dtype)
     response = torch.linalg.vector_norm(work, dim=spatial_dims, keepdim=True)
-    response = response / (response.mean(dim=1, keepdim=True) + eps)
+    response = response / (response.mean(dim=channel_dim, keepdim=True) + eps)
     # Factor out `work` so autograd does not retain a full extra `work * response` buffer.
     scale = gamma_w * response + 1.0
     return (work * scale + beta_w).to(dtype=x.dtype)
@@ -77,16 +84,30 @@ class GRN1d(nn.Module):
     GRN enhances inter-channel feature competition and promotes diversity.
     Replaces LayerScale in ConvNeXt V2.
 
+    Supports both channels-first ``(B, C, L)`` (default) and channels-last
+    ``(B, L, C)`` tensors while storing ``gamma``/``beta`` with identical
+    ``(1, C, 1)`` parameter shapes for checkpoint compatibility.
+
     Reference: ConvNeXt V2 (CVPR 2023)
     """
 
-    def __init__(self, dim: int, eps: float = 1e-6):
+    def __init__(self, dim: int, eps: float = 1e-6, *, channels_last: bool = False):
         super().__init__()
         self.gamma = nn.Parameter(torch.zeros(1, dim, 1))
         self.beta = nn.Parameter(torch.zeros(1, dim, 1))
         self.eps = eps
+        self.channels_last = channels_last
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if self.channels_last:
+            return _global_response_norm(
+                x,
+                self.gamma.view(1, 1, -1),
+                self.beta.view(1, 1, -1),
+                (1,),
+                self.eps,
+                channel_dim=-1,
+            )
         return _global_response_norm(x, self.gamma, self.beta, (2,), self.eps)
 
 
@@ -97,16 +118,30 @@ class GRN2d(nn.Module):
     GRN enhances inter-channel feature competition and promotes diversity.
     Replaces LayerScale in ConvNeXt V2.
 
+    Supports both channels-first ``(B, C, H, W)`` (default) and channels-last
+    ``(B, H, W, C)`` tensors while storing ``gamma``/``beta`` with identical
+    ``(1, C, 1, 1)`` parameter shapes for checkpoint compatibility.
+
     Reference: ConvNeXt V2 (CVPR 2023)
     """
 
-    def __init__(self, dim: int, eps: float = 1e-6):
+    def __init__(self, dim: int, eps: float = 1e-6, *, channels_last: bool = False):
         super().__init__()
         self.gamma = nn.Parameter(torch.zeros(1, dim, 1, 1))
         self.beta = nn.Parameter(torch.zeros(1, dim, 1, 1))
         self.eps = eps
+        self.channels_last = channels_last
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if self.channels_last:
+            return _global_response_norm(
+                x,
+                self.gamma.view(1, 1, 1, -1),
+                self.beta.view(1, 1, 1, -1),
+                (1, 2),
+                self.eps,
+                channel_dim=-1,
+            )
         return _global_response_norm(x, self.gamma, self.beta, (2, 3), self.eps)
 
 
@@ -117,16 +152,30 @@ class GRN3d(nn.Module):
     GRN enhances inter-channel feature competition and promotes diversity.
     Replaces LayerScale in ConvNeXt V2.
 
+    Supports both channels-first ``(B, C, D, H, W)`` (default) and channels-last
+    ``(B, D, H, W, C)`` tensors while storing ``gamma``/``beta`` with identical
+    ``(1, C, 1, 1, 1)`` parameter shapes for checkpoint compatibility.
+
     Reference: ConvNeXt V2 (CVPR 2023)
     """
 
-    def __init__(self, dim: int, eps: float = 1e-6):
+    def __init__(self, dim: int, eps: float = 1e-6, *, channels_last: bool = False):
         super().__init__()
         self.gamma = nn.Parameter(torch.zeros(1, dim, 1, 1, 1))
         self.beta = nn.Parameter(torch.zeros(1, dim, 1, 1, 1))
         self.eps = eps
+        self.channels_last = channels_last
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if self.channels_last:
+            return _global_response_norm(
+                x,
+                self.gamma.view(1, 1, 1, 1, -1),
+                self.beta.view(1, 1, 1, 1, -1),
+                (1, 2, 3),
+                self.eps,
+                channel_dim=-1,
+            )
         return _global_response_norm(x, self.gamma, self.beta, (2, 3, 4), self.eps)
 
 
@@ -179,6 +228,132 @@ class LayerNormNd(nn.Module):
         else:
             raise ValueError(f"Unsupported dimension: {self.dim}")
         return x
+
+
+# =============================================================================
+# SINGLETON-SAFE BATCH NORMALIZATION
+# =============================================================================
+
+
+def _is_singleton_spatial(x: torch.Tensor) -> bool:
+    """Return True when a tensor has batch_size=1 and 1 spatial element per channel."""
+    return x.shape[0] == 1 and all(dim == 1 for dim in x.shape[2:])
+
+
+if TYPE_CHECKING:
+    _SingletonSafeBNBase = nn.modules.batchnorm._BatchNorm
+else:
+    _SingletonSafeBNBase = object
+
+
+class _SingletonSafeBatchNormMixin(_SingletonSafeBNBase):
+    """Fall back to running stats only on ``B=1`` singleton-spatial inputs during training."""
+
+    def forward(self, input: torch.Tensor) -> torch.Tensor:
+        if (
+            self.training
+            and _is_singleton_spatial(input)
+            and self.running_mean is not None
+            and self.running_var is not None
+        ):
+            return F.batch_norm(
+                input,
+                self.running_mean,
+                self.running_var,
+                self.weight,
+                self.bias,
+                training=False,
+                momentum=0.0,
+                eps=self.eps,
+            )
+        return super().forward(input)
+
+
+class SingletonSafeBatchNorm1d(_SingletonSafeBatchNormMixin, nn.BatchNorm1d):
+    """BatchNorm1d that avoids training-mode crashes on ``(1, C, 1)`` inputs."""
+
+
+class SingletonSafeBatchNorm2d(_SingletonSafeBatchNormMixin, nn.BatchNorm2d):
+    """BatchNorm2d that avoids training-mode crashes on ``(1, C, 1, 1)`` inputs."""
+
+
+class SingletonSafeBatchNorm3d(_SingletonSafeBatchNormMixin, nn.BatchNorm3d):
+    """BatchNorm3d that avoids training-mode crashes on ``(1, C, 1, 1, 1)`` inputs."""
+
+
+_BatchNormType = type[nn.modules.batchnorm._BatchNorm]
+_SINGLETON_SAFE_BN_MAP: dict[type[nn.Module], _BatchNormType] = {
+    nn.BatchNorm1d: SingletonSafeBatchNorm1d,
+    nn.BatchNorm2d: SingletonSafeBatchNorm2d,
+    nn.BatchNorm3d: SingletonSafeBatchNorm3d,
+}
+_SINGLETON_SAFE_ACT_BN_CACHE: dict[_BatchNormType, _BatchNormType] = {}
+
+
+def _get_singleton_safe_act_bn_class(bn_cls: _BatchNormType) -> _BatchNormType:
+    """Build a cached singleton-safe subclass for BatchNorm+drop+act layers (e.g. timm)."""
+    cached = _SINGLETON_SAFE_ACT_BN_CACHE.get(bn_cls)
+    if cached is not None:
+        return cached
+
+    def _safe_forward(self, x: torch.Tensor) -> torch.Tensor:
+        if (
+            self.training
+            and _is_singleton_spatial(x)
+            and self.running_mean is not None
+            and self.running_var is not None
+        ):
+            x = F.batch_norm(
+                x,
+                self.running_mean,
+                self.running_var,
+                self.weight,
+                self.bias,
+                training=False,
+                momentum=0.0,
+                eps=self.eps,
+            )
+            x = self.drop(x)
+            return self.act(x)
+        return bn_cls.forward(self, x)
+
+    safe_cls = cast(
+        "_BatchNormType",
+        type(
+            f"SingletonSafe{bn_cls.__name__}",
+            (bn_cls,),
+            {"forward": _safe_forward, "__module__": __name__},
+        ),
+    )
+    _SINGLETON_SAFE_ACT_BN_CACHE[bn_cls] = safe_cls
+    return safe_cls
+
+
+def make_batchnorm_singleton_safe(module: nn.Module) -> int:
+    """Upgrade BatchNorm submodules in-place to handle ``B=1`` singleton spatial maps.
+
+    Preserves all parameters, buffers, hooks, ``isinstance(..., nn.BatchNorm*d)``,
+    and ``state_dict`` keys while keeping ``eval()`` and ``B >= 2`` numerics exact.
+    """
+    upgraded = 0
+    for submodule in module.modules():
+        cls = type(submodule)
+        if isinstance(submodule, _SingletonSafeBatchNormMixin) or cls in (
+            _SINGLETON_SAFE_ACT_BN_CACHE.values()
+        ):
+            continue
+        safe_cls = _SINGLETON_SAFE_BN_MAP.get(cls)
+        if safe_cls is not None:
+            submodule.__class__ = safe_cls
+            upgraded += 1
+        elif (
+            isinstance(submodule, nn.modules.batchnorm._BatchNorm)
+            and hasattr(submodule, "drop")
+            and hasattr(submodule, "act")
+        ):
+            submodule.__class__ = _get_singleton_safe_act_bn_class(type(submodule))
+            upgraded += 1
+    return upgraded
 
 
 # =============================================================================
@@ -367,23 +542,42 @@ def adapt_input_channels(
         with torch.no_grad():
             if new_in_channels == conv_layer.in_channels:
                 weight = conv_layer.weight
-            elif new_in_channels == 1:
-                weight = (
-                    conv_layer.weight.float()
-                    .sum(dim=1, keepdim=True)
-                    .to(dtype=conv_layer.weight.dtype)
-                )
             else:
-                repeats = math.ceil(new_in_channels / conv_layer.in_channels)
-                repeat_shape = (1, repeats) + (1,) * (conv_layer.weight.ndim - 2)
-                weight = conv_layer.weight.repeat(*repeat_shape)[:, :new_in_channels]
-                weight = weight * (conv_layer.in_channels / new_in_channels)
+                # Sum original channels in FP32 so uniform/replicated inputs match
+                # pretrained pre-activation scale and preserve RGB symmetry for all
+                # target channel counts, then divide evenly across new_in_channels.
+                summed = conv_layer.weight.float().sum(dim=1, keepdim=True)
+                if new_in_channels > 1:
+                    expand_shape = (-1, int(new_in_channels)) + (-1,) * (
+                        summed.ndim - 2
+                    )
+                    summed = summed.expand(*expand_shape) / float(new_in_channels)
+                weight = summed.to(dtype=conv_layer.weight.dtype)
             new_conv.weight.copy_(weight)
             if conv_layer.bias is not None:
                 new_conv.bias.copy_(conv_layer.bias)
     else:
         new_conv.reset_parameters()
     return new_conv
+
+
+def _get_child_module(parent: nn.Module, name: str) -> nn.Module:
+    """Resolve a direct child module safely across Sequential/ModuleList/ModuleDict."""
+    if name.isdigit() and isinstance(parent, (nn.Sequential, nn.ModuleList)):
+        return parent[int(name)]
+    if isinstance(parent, nn.ModuleDict):
+        return parent[name]
+    return getattr(parent, name)
+
+
+def _set_child_module(parent: nn.Module, name: str, child: nn.Module) -> None:
+    """Replace a direct child module safely across Sequential/ModuleList/ModuleDict."""
+    if name.isdigit() and isinstance(parent, (nn.Sequential, nn.ModuleList)):
+        parent[int(name)] = child
+    elif isinstance(parent, nn.ModuleDict):
+        parent[name] = child
+    else:
+        setattr(parent, name, child)
 
 
 def adapt_first_conv_for_single_channel(
@@ -397,13 +591,14 @@ def adapt_first_conv_for_single_channel(
     This is a convenience function for torchvision-style models where the path
     to the first conv layer is known. It modifies the model in-place.
 
-    For pretrained models, the RGB weights are averaged to create grayscale weights,
-    which provides a reasonable initialization for single-channel inputs.
+    For pretrained models, the RGB weights are summed to create single-channel
+    weights matching replicated RGB pre-activation scale (preserving pretrained
+    bias and downstream BatchNorm running statistics).
 
     Args:
         module: The model or submodule containing the conv layer
         conv_path: Dot-separated path to the conv layer (e.g., "conv1", "features.0.0")
-        pretrained: Whether to adapt pretrained weights by averaging RGB channels
+        pretrained: Whether to adapt pretrained weights by summing RGB channels
 
     Example:
         >>> # For torchvision ResNet
@@ -423,25 +618,15 @@ def adapt_first_conv_for_single_channel(
     parts = conv_path.split(".")
     parent = module
     for part in parts[:-1]:
-        if part.isdigit():
-            parent = parent[int(part)]
-        else:
-            parent = getattr(parent, part)
+        parent = _get_child_module(parent, part)
 
     # Get the final attribute name and the old conv
     final_attr = parts[-1]
-    if final_attr.isdigit():
-        old_conv = parent[int(final_attr)]
-    else:
-        old_conv = getattr(parent, final_attr)
+    old_conv = _get_child_module(parent, final_attr)
 
     # Create and set the new conv
     new_conv = adapt_input_channels(old_conv, new_in_channels=1, pretrained=pretrained)
-
-    if final_attr.isdigit():
-        parent[int(final_attr)] = new_conv
-    else:
-        setattr(parent, final_attr, new_conv)
+    _set_child_module(parent, final_attr, new_conv)
 
 
 def infer_backbone_features(
@@ -458,7 +643,7 @@ def infer_backbone_features(
     BatchNorm running statistics and supports ``batch_size=1`` on small spatial inputs.
     """
     was_training = backbone.training
-    param_or_buf = next(backbone.parameters(), None)
+    param_or_buf: torch.Tensor | None = next(backbone.parameters(), None)
     if param_or_buf is None:
         param_or_buf = next(backbone.buffers(), None)
     device = param_or_buf.device if param_or_buf is not None else torch.device("cpu")
@@ -492,7 +677,7 @@ def find_and_adapt_input_convs(
 
     Args:
         backbone: The backbone model to adapt
-        pretrained: Whether to adapt pretrained weights by averaging RGB channels
+        pretrained: Whether to adapt pretrained weights by summing RGB channels
         adapt_all: If True, adapt all ungrouped 3-channel Conv layers.
                    If False (default), only adapt the first one found.
 
@@ -539,20 +724,13 @@ def find_and_adapt_input_convs(
             parts = name.split(".")
             parent = backbone
             for part in parts[:-1]:
-                if part.isdigit():
-                    parent = parent[int(part)]
-                else:
-                    parent = getattr(parent, part)
+                parent = _get_child_module(parent, part)
 
             child_name = parts[-1]
             new_conv = adapt_input_channels(
                 module, new_in_channels=1, pretrained=pretrained
             )
-
-            if child_name.isdigit():
-                parent[int(child_name)] = new_conv
-            else:
-                setattr(parent, child_name, new_conv)
+            _set_child_module(parent, child_name, new_conv)
 
             adapted_ids.add(id(module))
             adapted_ids.add(id(new_conv))

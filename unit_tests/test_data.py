@@ -1074,3 +1074,231 @@ class TestExplicitKeyValidation:
 
         assert X_loaded.shape[0] == 10
         assert y_loaded is None  # No outputs available
+
+
+# ==============================================================================
+# PHASE 2 REGRESSION TESTS (H6, H7, H16, H18, M12, MULTIPROCESSING)
+# ==============================================================================
+class TestDataAuditRegressions:
+    """Regression tests for sparse NPZ caching, MAT v7.3, JSON metadata, manifests, and workers."""
+
+    def test_transposed_h5_dataset_tuple_indexing(self, tmp_path):
+        """_TransposedH5Dataset supports multi-axis tuple indexing matching .T (H7)."""
+        from wavedl.utils.data import _TransposedH5Dataset
+
+        logical = np.arange(2 * 3 * 4, dtype=np.float32).reshape(2, 3, 4)
+        p = tmp_path / "t.h5"
+        with h5py.File(p, "w") as f:
+            f.create_dataset("arr", data=logical.T)
+        with h5py.File(p, "r") as f:
+            view = _TransposedH5Dataset(f["arr"], file_handle=f)
+            assert view[1, 2, 3] == logical[1, 2, 3]
+            np.testing.assert_array_equal(view[:, 1], logical[:, 1])
+            np.testing.assert_array_equal(view[0:2, :, 1:3], logical[0:2, :, 1:3])
+            np.testing.assert_array_equal(view[..., 2], logical[..., 2])
+
+    def test_mat_v73_sparse_layout_and_all_zero_sparse_group(self, tmp_path):
+        """MAT v7.3 CSC sparse matrices are not double-transposed and all-zero groups work (H18)."""
+        from scipy.sparse import csc_matrix
+
+        from wavedl.utils.data import MATSource
+
+        # Non-empty sparse (5 samples x 3 features)
+        original = np.arange(15, dtype=np.float64).reshape(5, 3)
+        sp_mat = csc_matrix(original)
+        p_nz = tmp_path / "sparse_nz.mat"
+        with h5py.File(p_nz, "w") as f:
+            g = f.create_group("X")
+            g["data"] = sp_mat.data
+            g["ir"] = sp_mat.indices
+            g["jc"] = sp_mat.indptr
+            g.attrs["MATLAB_sparse"] = original.shape[0]
+            f.create_dataset("Y", data=np.arange(5, dtype=np.float64).reshape(1, 5))
+
+        x_eager, y_eager = MATSource().load(str(p_nz))
+        np.testing.assert_array_equal(x_eager, original)
+        assert y_eager.shape == (5, 1)
+        with MATSource().load_mmap(str(p_nz)) as (x_mm, _):
+            np.testing.assert_array_equal(x_mm, original)
+        x_test, y_test = load_test_data(str(p_nz), max_samples=3)
+        assert x_test.shape == (3, 1, 3)
+        np.testing.assert_array_equal(x_test[:, 0].numpy(), original[:3])
+        assert y_test.shape == (3, 1)
+
+        # All-zero MATLAB v7.3 sparse group (only 'jc' + 'MATLAB_sparse', no 'data'/'ir')
+        p_zero = tmp_path / "sparse_zero.mat"
+        with h5py.File(p_zero, "w") as f:
+            g = f.create_group("X")
+            g["jc"] = np.zeros(4, dtype=np.uint64)  # 3 cols
+            g.attrs["MATLAB_sparse"] = 4  # 4 rows
+            f.create_dataset("Y", data=np.zeros((1, 4), dtype=np.float64))
+
+        x_z, y_z = MATSource().load(str(p_zero))
+        assert x_z.shape == (4, 3)
+        assert x_z.dtype == np.float64
+        np.testing.assert_array_equal(x_z, np.zeros((4, 3)))
+        assert y_z.shape == (4, 1)
+
+    def test_prepare_data_writes_json_metadata_and_gates_legacy_pkl(self, tmp_path):
+        """prepare_data writes data_metadata.json and gates legacy data_metadata.pkl behind allow_pickle (H16)."""
+        import argparse
+        import logging
+        import pickle
+
+        from wavedl.utils.data import prepare_data
+
+        class _CPUAcc:
+            num_processes = 1
+            is_main_process = True
+            device = torch.device("cpu")
+
+            @staticmethod
+            def wait_for_everyone():
+                pass
+
+        data_path = tmp_path / "train.npz"
+        np.savez(
+            data_path,
+            input_train=np.ones((6, 8, 8), dtype=np.float32),
+            output_train=np.arange(6, dtype=np.float32).reshape(-1, 1),
+        )
+        cache_dir = tmp_path / "cache"
+        args = argparse.Namespace(
+            data_path=str(data_path), seed=1, batch_size=2, workers=0
+        )
+        prepare_data(
+            args, logging.getLogger("test"), _CPUAcc(), cache_dir=str(cache_dir)
+        )
+        assert (cache_dir / "data_metadata.json").is_file()
+        assert not (cache_dir / "data_metadata.pkl").exists()
+
+        # Replace with legacy data_metadata.pkl -> rejected when allow_pickle=False
+        import json
+
+        meta = json.loads(
+            (cache_dir / "data_metadata.json").read_text(encoding="utf-8")
+        )
+        meta["shape"] = tuple(meta["shape"])
+        meta["target_shape"] = tuple(meta["target_shape"])
+        meta["target_cache_shape"] = tuple(meta["target_cache_shape"])
+        (cache_dir / "data_metadata.json").unlink()
+        with (cache_dir / "data_metadata.pkl").open("wb") as f:
+            pickle.dump(meta, f)
+
+        with pytest.raises(ValueError, match="allow_pickle"):
+            prepare_data(
+                args, logging.getLogger("test"), _CPUAcc(), cache_dir=str(cache_dir)
+            )
+
+        # Allowed when allow_pickle=True
+        args.allow_pickle = True
+        prepare_data(
+            args, logging.getLogger("test"), _CPUAcc(), cache_dir=str(cache_dir)
+        )
+
+    def test_prepare_data_keeps_sparse_npz_lazy_and_fit_resume_scaler(
+        self, tmp_path, monkeypatch
+    ):
+        """prepare_data and _fit_resume_scaler pass keep_sparse=True for NPZ (H6)."""
+        import argparse
+        import logging
+
+        from scipy.sparse import csr_matrix
+
+        from wavedl.utils.data import NPZSource, _fit_resume_scaler, prepare_data
+
+        class _CPUAcc:
+            num_processes = 1
+            is_main_process = True
+            device = torch.device("cpu")
+
+            @staticmethod
+            def wait_for_everyone():
+                pass
+
+        mats = np.empty(6, dtype=object)
+        for i in range(6):
+            mats[i] = csr_matrix(np.full((4, 4), float(i), dtype=np.float32))
+        data_path = tmp_path / "sparse.npz"
+        np.savez(
+            data_path,
+            input_train=mats,
+            output_train=np.arange(6, dtype=np.float32).reshape(-1, 1),
+        )
+
+        seen_keep_sparse: list[bool] = []
+        orig_load_mmap = NPZSource.load_mmap
+
+        def _spy(self, path, *, keep_sparse=False):
+            seen_keep_sparse.append(bool(keep_sparse))
+            return orig_load_mmap(self, path, keep_sparse=keep_sparse)
+
+        monkeypatch.setattr(NPZSource, "load_mmap", _spy)
+        args = argparse.Namespace(
+            data_path=str(data_path),
+            seed=2,
+            batch_size=2,
+            workers=0,
+            allow_pickle=True,
+        )
+        train_dl, _val_dl, sc, in_shape, out_dim = prepare_data(
+            args, logging.getLogger("test"), _CPUAcc(), cache_dir=str(tmp_path / "c")
+        )
+        assert in_shape == (4, 4) and out_dim == 1
+        assert seen_keep_sparse and all(seen_keep_sparse)
+        resumed_sc = _fit_resume_scaler(args, 0.2)
+        np.testing.assert_allclose(resumed_sc.mean_, sc.mean_)
+        assert len(seen_keep_sparse) == 2 and all(seen_keep_sparse)
+        assert len(train_dl.dataset) > 0
+
+    def test_load_test_data_honors_max_samples_on_manifest(self, tmp_path):
+        """load_test_data respects max_samples on .txt shard manifests (M12)."""
+        xp = tmp_path / "x.npy"
+        yp = tmp_path / "y.npy"
+        np.save(xp, np.ones((10, 2, 4, 4), dtype=np.float32))
+        np.save(yp, np.arange(10, dtype=np.float64).reshape(10, 1))
+        manifest = tmp_path / "test.txt"
+        manifest.write_text(f"{xp.name}\t{yp.name}\n", encoding="utf-8")
+
+        X_m, y_m = load_test_data(str(manifest), max_samples=3)
+        try:
+            assert len(X_m.source._maps) == 0
+            assert len(X_m) == 3
+            assert X_m.shape == (3, 2, 4, 4)
+            assert y_m is not None and y_m.shape == (3, 1)
+            np.testing.assert_array_equal(y_m.numpy().ravel(), [0.0, 1.0, 2.0])
+        finally:
+            X_m.close()
+
+        X_l, y_l = load_test_data(str(manifest), max_samples=2, lazy_targets=True)
+        try:
+            assert len(X_l) == 2 and len(y_l) == 2
+        finally:
+            X_l.close()
+            y_l.close()
+
+    def test_memmap_dataset_real_num_workers_2(self, tmp_path):
+        """MemmapDataset works cleanly under DataLoader(num_workers=2) with memmap_worker_init_fn."""
+        from torch.utils.data import DataLoader
+
+        from wavedl.utils.data import MemmapDataset, memmap_worker_init_fn
+
+        shape = (12, 1, 8, 8)
+        mmap_path = str(tmp_path / "cache.dat")
+        arr = np.arange(np.prod(shape), dtype=np.float32).reshape(shape)
+        fp = np.memmap(mmap_path, dtype="float32", mode="w+", shape=shape)
+        fp[:] = arr
+        fp.flush()
+        del fp
+
+        y = torch.arange(12, dtype=torch.float32).unsqueeze(1)
+        ds = MemmapDataset(mmap_path, y, shape, np.arange(12))
+        loader = DataLoader(
+            ds,
+            batch_size=4,
+            shuffle=False,
+            num_workers=2,
+            worker_init_fn=memmap_worker_init_fn,
+        )
+        xs = torch.cat([xb for xb, _ in loader], dim=0).numpy()
+        np.testing.assert_array_equal(xs, arr)

@@ -12,15 +12,17 @@ Author: Ductho Le (ductho.le@outlook.com)
 Version: 1.0.0
 """
 
+import contextlib
 import gc
 import hashlib
+import json
 import logging
 import math
 import os
 import pickle
 from abc import ABC, abstractmethod
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal, cast
 
 import h5py
 import numpy as np
@@ -431,7 +433,7 @@ class NPZSource(DataSource):
     def _safe_load(
         path: str,
         keys_to_probe: list[str],
-        mmap_mode: str | None = None,
+        mmap_mode: Literal["r+", "r", "w+", "c"] | None = None,
         *,
         allow_pickle: bool = False,
     ):
@@ -501,23 +503,15 @@ class NPZSource(DataSource):
 
         return inp, outp
 
-    def load_mmap(self, path: str) -> LazyDataHandle:
+    def load_mmap(self, path: str, *, keep_sparse: bool = False) -> LazyDataHandle:
         """
         Load NPZ arrays through the common lazy-handle interface.
 
         NumPy cannot memory-map members of a ZIP archive. Both requested
         arrays are materialized in RAM, even with mmap_mode='r'. Use HDF5 or
-        MATLAB v7.3 files when datasets exceed available memory.
-
-        Returns a LazyDataHandle for consistent API across all data sources.
-        The NpzFile is kept open for lazy access.
-
-        Usage:
-            with source.load_mmap(path) as (inputs, outputs):
-                # Use inputs and outputs
-                pass  # File automatically closed
-
-        Note: Returned arrays are independent of the original archive.
+        MATLAB v7.3 files when datasets exceed available memory. When
+        ``keep_sparse=True``, 1-D object arrays of per-sample sparse matrices
+        remain sparse for lazy per-sample densification in ``CVDataset``.
         """
         data = np.load(path, allow_pickle=self.allow_pickle, mmap_mode="r")
         try:
@@ -533,7 +527,18 @@ class NPZSource(DataSource):
                     f"Found: {keys}"
                 )
 
-            inp = _materialize_npz_array(data[input_key])
+            raw_inp = data[input_key]
+            if (
+                keep_sparse
+                and isinstance(raw_inp, np.ndarray)
+                and raw_inp.dtype == object
+                and raw_inp.ndim == 1
+                and len(raw_inp) > 0
+                and (issparse(raw_inp[0]) or hasattr(raw_inp[0], "toarray"))
+            ):
+                inp = raw_inp
+            else:
+                inp = _materialize_npz_array(raw_inp)
             outp = _materialize_npz_array(data[output_key])
         except Exception as e:
             data.close()
@@ -720,6 +725,42 @@ class _TransposedH5Dataset:
             # This matches the behavior of .T on a numpy array
             return np.transpose(data, axes=self._transpose_axes)
 
+        elif isinstance(idx, tuple):
+            # Multi-axis indexing (e.g., outputs[0, i] or outputs[:, i]):
+            # expand Ellipsis, pad trailing axes, reverse into HDF5 order,
+            # then reverse remaining axes of the sliced result.
+            rank = len(self.shape)
+            ellipsis_count = sum(1 for item in idx if item is Ellipsis)
+            if ellipsis_count > 1:
+                raise IndexError("An index can only have a single ellipsis ('...').")
+            expanded: list[Any] = []
+            for item in idx:
+                if isinstance(item, bool | np.bool_):
+                    raise TypeError("Boolean scalar indexing is not supported.")
+                if item is None:
+                    raise TypeError("None/newaxis indexing is not supported.")
+                if item is Ellipsis:
+                    fill = rank - (len(idx) - 1)
+                    if fill < 0:
+                        raise IndexError(
+                            f"Too many indices for array of dimension {rank}."
+                        )
+                    expanded.extend([slice(None)] * fill)
+                else:
+                    expanded.append(item)
+            if len(expanded) > rank:
+                raise IndexError(f"Too many indices for array of dimension {rank}.")
+            while len(expanded) < rank:
+                expanded.append(slice(None))
+            h5_idx = tuple(
+                int(item) if isinstance(item, int | np.integer) else item
+                for item in reversed(expanded)
+            )
+            data = self._dataset[h5_idx]
+            if np.ndim(data) <= 1:
+                return data
+            return np.transpose(data)
+
         elif isinstance(idx, list | np.ndarray):
             idx_arr = np.asarray(idx)
             if idx_arr.dtype == bool:
@@ -771,10 +812,19 @@ class MATSource(DataSource):
     @staticmethod
     def _is_sparse_dataset(dataset) -> bool:
         """Check if an HDF5 dataset/group represents a MATLAB sparse matrix."""
-        # MATLAB v7.3 stores sparse matrices as groups with 'data', 'ir', 'jc' keys
+        # MATLAB v7.3 stores sparse matrices as groups with 'jc' + 'MATLAB_sparse'
+        # (non-empty sparse groups also include 'data' and 'ir'; all-zero sparse
+        # groups omit 'data'/'ir').
         if hasattr(dataset, "keys"):
             keys = set(dataset.keys())
-            return {"data", "ir", "jc"}.issubset(keys)
+            if {"data", "ir", "jc"}.issubset(keys):
+                return True
+            if (
+                hasattr(dataset, "attrs")
+                and "MATLAB_sparse" in dataset.attrs
+                and "jc" in keys
+            ):
+                return True
         return False
 
     @staticmethod
@@ -782,16 +832,24 @@ class MATSource(DataSource):
         """Convert MATLAB sparse matrix (CSC format in HDF5) to dense numpy array."""
         from scipy.sparse import csc_matrix
 
-        data = np.array(group["data"])
-        ir = np.array(group["ir"])  # row indices
         jc = np.array(group["jc"])  # column pointers
+        ncols = len(jc) - 1
+        has_values = "data" in group and "ir" in group
+        if has_values:
+            data = np.array(group["data"])
+            ir = np.array(group["ir"])  # row indices
+        else:
+            data = np.empty(0, dtype=np.float64)
+            ir = np.empty(0, dtype=np.int64)
 
         # Get shape from MATLAB attributes or infer
         if "MATLAB_sparse" in group.attrs:
             nrows = int(np.asarray(group.attrs["MATLAB_sparse"]).item())
         else:
             nrows = int(ir.max()) + 1 if len(ir) > 0 else 0
-        ncols = len(jc) - 1
+
+        if not has_values:
+            return np.zeros((nrows, ncols), dtype=np.float64)
 
         sparse_mat = csc_matrix((data, ir, jc), shape=(nrows, ncols))
         return sparse_mat.toarray()
@@ -895,14 +953,11 @@ class MATSource(DataSource):
         dataset = f[key]
 
         if self._is_sparse_dataset(dataset):
-            # Sparse matrix: convert to dense
-            arr = self._load_sparse_to_dense(dataset)
-        else:
-            # Regular dense array
-            arr = np.array(dataset)
+            # CSC sparse matrices already have MATLAB's exact (nrows, ncols) layout
+            return self._load_sparse_to_dense(dataset)
 
-        # Transpose for MATLAB column-major -> Python row-major
-        return arr.T
+        # Regular dense array: transpose for MATLAB column-major -> Python row-major
+        return np.array(dataset).T
 
     def load(self, path: str) -> tuple[np.ndarray, np.ndarray]:
         """Load MAT v7.3 file using h5py."""
@@ -987,7 +1042,7 @@ class MATSource(DataSource):
             outp_dataset = f[output_key]
 
             if self._is_sparse_dataset(inp_dataset):
-                inp = self._load_sparse_to_dense(inp_dataset).T
+                inp = self._load_sparse_to_dense(inp_dataset)
             else:
                 # Wrap h5py dataset with transpose view for consistent axis order
                 # MATLAB stores column-major, Python expects row-major
@@ -995,7 +1050,7 @@ class MATSource(DataSource):
                 inp = _TransposedH5Dataset(inp_dataset, file_handle=f)
 
             if self._is_sparse_dataset(outp_dataset):
-                outp = self._load_sparse_to_dense(outp_dataset).T
+                outp = self._load_sparse_to_dense(outp_dataset)
             else:
                 # Wrap h5py dataset with transpose view (shares same file handle)
                 outp = _TransposedH5Dataset(outp_dataset, file_handle=f)
@@ -1247,11 +1302,17 @@ def _load_mat_for_test(
             # OOM guard
             input_dataset = f[inp_key]
             is_sparse_inp = mat_source._is_sparse_dataset(input_dataset)
-            n_samples = (
-                len(input_dataset["jc"]) - 1
-                if is_sparse_inp
-                else input_dataset.shape[-1]
-            )  # MAT is transposed
+            if is_sparse_inp:
+                if "MATLAB_sparse" in input_dataset.attrs:
+                    n_samples = int(
+                        np.asarray(input_dataset.attrs["MATLAB_sparse"]).item()
+                    )
+                elif "ir" in input_dataset and len(input_dataset["ir"]) > 0:
+                    n_samples = int(np.max(input_dataset["ir"])) + 1
+                else:
+                    n_samples = 0
+            else:
+                n_samples = input_dataset.shape[-1]  # Dense MAT is transposed
             if max_samples is None and n_samples > 100000:
                 raise ValueError(
                     f"Dataset has {n_samples:,} samples. load_test_data() loads "
@@ -1338,26 +1399,44 @@ def load_test_data(
             ShardManifestDataset,
         )
 
-        source = ShardManifestDataset(path)
+        manifest_source = ShardManifestDataset(path)
+        view = manifest_source
         try:
-            if input_channels is not None and input_channels != source.in_channels:
+            if (
+                input_channels is not None
+                and input_channels != manifest_source.in_channels
+            ):
                 raise ValueError(
                     f"Requested input_channels={input_channels}, "
-                    f"but manifest has {source.in_channels} channels."
+                    f"but manifest has {manifest_source.in_channels} channels."
+                )
+            if max_samples is not None:
+                view = manifest_source.clone_with(
+                    indices=np.arange(
+                        min(len(manifest_source), max(0, int(max_samples)))
+                    )
                 )
             if not load_targets:
-                return ManifestInputs(source), None
+                return ManifestInputs(view), None
             if lazy_targets:
-                return ManifestInputs(source), ManifestTargets(source.clone_with())
-            labels_np = _as_finite_target_array(
-                np.concatenate(list(source.target_batches()), axis=0), "Targets"
-            )
+                return ManifestInputs(view), ManifestTargets(
+                    view.clone_with(indices=view.indices)
+                )
+            batches = list(view.target_batches())
+            if batches:
+                labels_np = _as_finite_target_array(
+                    np.concatenate(batches, axis=0), "Targets"
+                )
+            else:
+                labels_np = np.empty((0, *view.target_shape), dtype=view.target_dtype)
             labels = torch.from_numpy(np.ascontiguousarray(labels_np))
         finally:
             # Release target shard mmaps immediately; ManifestInputs/ManifestTargets
             # reopen shards lazily on demand.
-            source.close()
-        return ManifestInputs(source), labels
+            if view is not manifest_source:
+                view.close()
+            manifest_source.close()
+        return ManifestInputs(view), labels
 
     if format == "auto":
         format = DataSource.detect_format(path)
@@ -1380,114 +1459,59 @@ def load_test_data(
             k for k in OUTPUT_KEYS if k != "output_test"
         ]
 
-    # Load data using appropriate source with test-key priority
-    # We detect keys first to ensure input_test/output_test are used when present
-    try:
-        if format == "npz":
-            inp, outp = _load_npz_for_test(
-                path,
-                custom_input_keys,
-                custom_output_keys,
-                input_key,
-                output_key,
-                allow_pickle=allow_pickle,
-                load_targets=load_targets,
-            )
-            if max_samples is not None:
-                inp = inp[:max_samples]
-                if outp is not None:
-                    outp = outp[:max_samples]
-        elif format == "hdf5":
-            inp, outp = _load_hdf5_for_test(
-                path,
-                custom_input_keys,
-                custom_output_keys,
-                input_key,
-                output_key,
-                load_targets=load_targets,
-                max_samples=max_samples,
-            )
-        elif format == "mat":
-            inp, outp = _load_mat_for_test(
-                path,
-                custom_input_keys,
-                custom_output_keys,
-                input_key,
-                output_key,
-                load_targets=load_targets,
-                max_samples=max_samples,
-            )
-        else:
-            # Fallback to default source.load() for unknown formats
-            inp, outp = source.load(path)
-            if not load_targets:
-                outp = None
-            if max_samples is not None:
-                inp = inp[:max_samples]
-                if outp is not None:
-                    outp = outp[:max_samples]
-    except KeyError as e:
-        # IMPORTANT: Only fall back to inference-only mode if outputs are
-        # genuinely missing (auto-detection failed). If user explicitly
-        # provided --output_key, they expect it to exist - don't silently drop.
-        if load_targets and output_key is not None:
-            raise KeyError(
-                f"Explicit --output_key '{output_key}' not found in file. "
-                f"Available keys depend on file format. Original error: {e}"
-            ) from e
-
-        # Also fail-fast if explicit input_key was provided but not found
-        # This prevents silently loading a different tensor when user mistyped key
-        if input_key is not None:
-            raise KeyError(
-                f"Explicit --input_key '{input_key}' not found in file. "
-                f"Original error: {e}"
-            ) from e
-
-        # Legitimate fallback: no explicit keys, outputs just not present
-        # Re-call helpers with None for explicit keys (validation already done above)
-        if format == "npz":
-            inp, outp = _load_npz_for_test(
-                path,
-                custom_input_keys,
-                custom_output_keys,
-                None,
-                None,
-                allow_pickle=allow_pickle,
-                load_targets=load_targets,
-            )
-            if max_samples is not None:
-                inp = inp[:max_samples]
-                if outp is not None:
-                    outp = outp[:max_samples]
-        elif format == "hdf5":
-            inp, outp = _load_hdf5_for_test(
-                path,
-                custom_input_keys,
-                custom_output_keys,
-                None,
-                None,
-                load_targets=load_targets,
-                max_samples=max_samples,
-            )
-        elif format == "mat":
-            inp, outp = _load_mat_for_test(
-                path,
-                custom_input_keys,
-                custom_output_keys,
-                None,
-                None,
-                load_targets=load_targets,
-                max_samples=max_samples,
-            )
-        else:
-            raise
+    # Load data using appropriate source with test-key priority.
+    # The format-specific test helpers already treat missing auto-detected
+    # outputs as inference-only (outp=None) and fail fast on missing inputs
+    # or explicit --input_key / --output_key mismatches.
+    if format == "npz":
+        inp, outp = _load_npz_for_test(
+            path,
+            custom_input_keys,
+            custom_output_keys,
+            input_key,
+            output_key,
+            allow_pickle=allow_pickle,
+            load_targets=load_targets,
+        )
+        if max_samples is not None:
+            inp = inp[:max_samples]
+            if outp is not None:
+                outp = outp[:max_samples]
+    elif format == "hdf5":
+        inp, outp = _load_hdf5_for_test(
+            path,
+            custom_input_keys,
+            custom_output_keys,
+            input_key,
+            output_key,
+            load_targets=load_targets,
+            max_samples=max_samples,
+        )
+    elif format == "mat":
+        inp, outp = _load_mat_for_test(
+            path,
+            custom_input_keys,
+            custom_output_keys,
+            input_key,
+            output_key,
+            load_targets=load_targets,
+            max_samples=max_samples,
+        )
+    else:
+        # Fallback to default source.load() for unknown formats
+        inp, outp = source.load(path)
+        if not load_targets:
+            outp = None
+        if max_samples is not None:
+            inp = inp[:max_samples]
+            if outp is not None:
+                outp = outp[:max_samples]
 
     # Handle sparse matrices
     if issparse(inp):
-        inp = inp.toarray()
+        inp = cast("Any", inp).toarray()
     if outp is not None and issparse(outp):
-        outp = outp.toarray()
+        outp = cast("Any", outp).toarray()
 
     # Convert to tensors
     inp = _as_finite_float32(inp, "Inputs")
@@ -1602,8 +1626,9 @@ def memmap_worker_init_fn(worker_id: int):
             if hasattr(ds, "_handle"):
                 ds._handle = None
             if isinstance(ds, Dataset):
-                if isinstance(getattr(ds, "_maps", None), dict):
-                    ds._maps = type(ds._maps)()
+                maps = getattr(ds, "_maps", None)
+                if isinstance(maps, dict):
+                    cast("Any", ds)._maps = type(maps)()
                 source = getattr(ds, "source", None)
                 if isinstance(source, Dataset):
                     _reset_memmap_handles(source)
@@ -1668,6 +1693,7 @@ class MemmapDataset(Dataset):
         self.target_memmap_path = target_memmap_path
         self.target_shape = target_shape
         self.target_data: np.memmap | None = None
+        self.in_channels: int = int(shape[1]) if len(shape) >= 2 else 1
 
     def __len__(self) -> int:
         return len(self.indices)
@@ -1683,7 +1709,7 @@ class MemmapDataset(Dataset):
 
         # .copy() detaches from mmap buffer - essential for PyTorch pinned memory
         x = torch.from_numpy(self.data[real_idx].copy()).contiguous()
-        if self.target_memmap_path is not None:
+        if self.target_memmap_path is not None and self.target_shape is not None:
             if self.target_data is None:
                 target_full_shape = (self.shape[0], *self.target_shape)
                 self.target_data = np.memmap(
@@ -1694,6 +1720,7 @@ class MemmapDataset(Dataset):
                 )
             y = torch.from_numpy(self.target_data[real_idx].copy()).contiguous()
         else:
+            assert self.targets is not None
             y = self.targets[real_idx]
 
         return x, y
@@ -1769,23 +1796,92 @@ def _validate_scaler_compatibility(current: Any, expected: Any) -> None:
         )
 
 
+DATA_META_JSON = "data_metadata.json"
+DATA_META_PKL = "data_metadata.pkl"
+_DATA_META_TUPLE_KEYS = frozenset({"shape", "target_shape", "target_cache_shape"})
+
+
+class _LegacyPickleCacheError(ValueError):
+    """Raised when legacy pickle cache metadata is encountered without allow_pickle."""
+
+
+def _load_data_metadata(
+    cache_dir: str | Path, *, allow_pickle: bool = False
+) -> dict[str, Any] | None:
+    """Load cache metadata, preferring safe ``data_metadata.json``.
+
+    Falls back to legacy ``data_metadata.pkl`` only when ``allow_pickle=True``.
+    """
+    from .checkpoint_io import _decode_json_value
+
+    target_dir = Path(cache_dir)
+    json_path = target_dir / DATA_META_JSON
+    if json_path.is_file():
+        with json_path.open("r", encoding="utf-8") as file:
+            raw = json.load(file)
+        if not isinstance(raw, dict):
+            raise ValueError(
+                f"Expected JSON object in {json_path}, got {type(raw).__name__}."
+            )
+        meta = _decode_json_value(raw)
+        for key in _DATA_META_TUPLE_KEYS:
+            if isinstance(meta.get(key), list):
+                meta[key] = tuple(int(v) for v in meta[key])
+        return meta
+
+    pkl_path = target_dir / DATA_META_PKL
+    if pkl_path.is_file():
+        if not allow_pickle:
+            raise _LegacyPickleCacheError(
+                f"Legacy cache metadata '{pkl_path.name}' requires pickle deserialization. "
+                "Delete the cache directory to rebuild safe 'data_metadata.json', "
+                "or pass --allow_pickle (allow_pickle=True) only for a trusted cache."
+            )
+        with pkl_path.open("rb") as file:
+            meta = pickle.load(file)
+        if not isinstance(meta, dict):
+            raise ValueError(f"Expected dict in {pkl_path}, got {type(meta).__name__}.")
+        return meta
+
+    return None
+
+
+def _load_scaler_with_trust(
+    cache_dir: str | Path, *, allow_pickle: bool = False
+) -> tuple[Any, Path | None]:
+    """Call checkpoint_io.load_scaler, forwarding allow_pickle when supported."""
+    from .checkpoint_io import load_scaler
+
+    try:
+        return load_scaler(cache_dir, allow_pickle=allow_pickle)
+    except TypeError:
+        return load_scaler(cache_dir)
+
+
 def _fit_resume_scaler(args: Any, val_split: float) -> Any:
     """Check new split statistics before modifying an existing run's cache."""
     data_format = DataSource.detect_format(args.data_path)
-    with get_data_source(
+    source = get_data_source(
         data_format, allow_pickle=getattr(args, "allow_pickle", False)
-    ).load_mmap(args.data_path) as (inputs, targets):
-        num_samples = len(inputs)
-        if data_format == "mat" and targets.ndim == 2:
-            targets = np.asarray(targets[:])
+    )
+    handle = (
+        source.load_mmap(args.data_path, keep_sparse=True)
+        if isinstance(source, NPZSource)
+        else source.load_mmap(args.data_path)
+    )
+    with handle as (inputs, targets):
+        num_samples = inputs.shape[0] if issparse(inputs) else len(inputs)
+        if data_format == "mat" and len(getattr(targets, "shape", ())) == 2:
+            targets = targets.toarray() if issparse(targets) else np.asarray(targets[:])
             if (targets.shape[0] == 1 and targets.shape[1] == num_samples) or (
                 targets.shape[1] == 1 and targets.shape[0] != num_samples
             ):
                 targets = targets.T
-        if len(targets) != num_samples:
+        targets_len = targets.shape[0] if issparse(targets) else len(targets)
+        if targets_len != num_samples:
             raise ValueError(
                 f"Input/output sample mismatch: {num_samples} inputs but "
-                f"{len(targets)} targets."
+                f"{targets_len} targets."
             )
         train_indices, _ = train_test_split(
             np.arange(num_samples), test_size=val_split, random_state=args.seed
@@ -1795,7 +1891,8 @@ def _fit_resume_scaler(args: Any, val_split: float) -> Any:
             return SpatialTargetScaler().fit_batches(
                 _iter_target_batches(targets, train_indices)
             )
-        return create_target_scaler(np.asarray(targets[:])[train_indices])
+        targets_arr = targets.toarray() if issparse(targets) else np.asarray(targets[:])
+        return create_target_scaler(targets_arr[train_indices])
 
 
 def prepare_data(
@@ -1842,7 +1939,7 @@ def prepare_data(
         - train_data_cache.dat: Memory-mapped input data
         - target_data_cache.dat: Memory-mapped scaled dense targets (field mode)
         - scaler.json: Fitted target scaler
-        - data_metadata.pkl: Shape and dimension metadata
+        - data_metadata.json: Shape and dimension metadata
     """
     from .preprocessing import (
         prepare_preprocessed_data,
@@ -1866,8 +1963,8 @@ def prepare_data(
     from .checkpoint_io import (
         SCALER_JSON,
         SCALER_PKL,
+        _atomic_json_dump,
         find_scaler_path,
-        load_scaler,
         save_scaler,
     )
 
@@ -1875,8 +1972,10 @@ def prepare_data(
     TARGET_CACHE_FILE = os.path.join(cache_dir, "target_data_cache.dat")
     SCALER_JSON_FILE = os.path.join(cache_dir, SCALER_JSON)
     SCALER_PKL_FILE = os.path.join(cache_dir, SCALER_PKL)
-    META_FILE = os.path.join(cache_dir, "data_metadata.pkl")
+    META_JSON_FILE = os.path.join(cache_dir, DATA_META_JSON)
+    META_PKL_FILE = os.path.join(cache_dir, DATA_META_PKL)
     ERROR_FILE = os.path.join(cache_dir, ".cache_error")
+    allow_pickle = bool(getattr(args, "allow_pickle", False))
     os.makedirs(cache_dir, exist_ok=True)
 
     # ==========================================================================
@@ -1885,11 +1984,13 @@ def prepare_data(
     # Validate cache exclusively on rank 0 to avoid redundant multi-rank SHA256
     # reads and close file-open races against stale metadata deletion on rank 0.
     cache_exists = False
+    has_meta = False
     if accelerator.is_main_process:
+        has_meta = os.path.exists(META_JSON_FILE) or os.path.exists(META_PKL_FILE)
         cache_exists = (
             os.path.exists(CACHE_FILE)
             and find_scaler_path(cache_dir) is not None
-            and os.path.exists(META_FILE)
+            and has_meta
         )
 
     # Validate cache using content hash (portable across folders/machines)
@@ -1897,10 +1998,30 @@ def prepare_data(
     # computing any expensive multi-GB file hash, and reuse the hash on rebuild.
     precomputed_hash: str | None = None
     precomputed_hash_mode: str | None = None
-    if accelerator.is_main_process and cache_exists:
+    meta_security_error: Exception | None = None
+    if accelerator.is_main_process and has_meta:
         try:
-            with open(META_FILE, "rb") as f:
-                meta = pickle.load(f)
+            meta = _load_data_metadata(cache_dir, allow_pickle=allow_pickle)
+        except _LegacyPickleCacheError as exc:
+            meta_security_error = exc
+            meta = None
+        except Exception as e:
+            logging.debug(f"Cache metadata read failed ({e}). Regenerating...")
+            meta = None
+            cache_exists = False
+    else:
+        meta = None
+
+    if torch.distributed.is_available() and torch.distributed.is_initialized():
+        sec_err_msgs = [str(meta_security_error) if meta_security_error else None]
+        torch.distributed.broadcast_object_list(sec_err_msgs, src=0)
+        if sec_err_msgs[0] is not None and meta_security_error is None:
+            meta_security_error = _LegacyPickleCacheError(sec_err_msgs[0])
+    if meta_security_error is not None:
+        raise meta_security_error
+
+    if accelerator.is_main_process and cache_exists and meta is not None:
+        try:
             cached_prep = meta.get("preprocessing") or {}
             if (
                 meta.get("source") in ("manifest", "preprocessed", "lazy_preprocessed")
@@ -1912,7 +2033,7 @@ def prepare_data(
             cached_file_size = meta.get("file_size", None)
             cached_content_hash = meta.get("content_hash", None)
             cached_hash_mode = meta.get("content_hash_mode", "sha256")
-            if meta.get("allow_pickle", True) != getattr(args, "allow_pickle", False):
+            if meta.get("allow_pickle", True) != allow_pickle:
                 cache_exists = False
             cached_single_ch = meta.get("single_channel", None)
             if cached_single_ch is not None and cached_single_ch != getattr(
@@ -1991,7 +2112,9 @@ def prepare_data(
             # Validate scaler file integrity early (cheap) before hashing
             if cache_exists:
                 try:
-                    _test_scaler, _ = load_scaler(cache_dir)
+                    _test_scaler, _ = _load_scaler_with_trust(
+                        cache_dir, allow_pickle=allow_pickle
+                    )
                     if (
                         _test_scaler is None
                         or not hasattr(_test_scaler, "scale_")
@@ -2044,7 +2167,9 @@ def prepare_data(
         if accelerator.is_main_process:
             try:
                 if cache_exists:
-                    cached_scaler, _ = load_scaler(cache_dir)
+                    cached_scaler, _ = _load_scaler_with_trust(
+                        cache_dir, allow_pickle=allow_pickle
+                    )
                     _validate_scaler_compatibility(cached_scaler, expected_scaler)
                 else:
                     # This extra streaming pass is restricted to a resume that
@@ -2067,7 +2192,7 @@ def prepare_data(
     # The barrier closes a race where non-main ranks could otherwise observe
     # stale metadata while rank 0 was recreating an interrupted dense cache.
     if not cache_exists and accelerator.is_main_process:
-        for sentinel in (META_FILE, ERROR_FILE):
+        for sentinel in (META_JSON_FILE, META_PKL_FILE, ERROR_FILE):
             if os.path.exists(sentinel):
                 try:
                     os.remove(sentinel)
@@ -2081,7 +2206,8 @@ def prepare_data(
                 # Delete stale cache files to force regeneration
                 # This prevents silent reuse of old data when metadata invalidates cache
                 for stale_file in [
-                    META_FILE,
+                    META_JSON_FILE,
+                    META_PKL_FILE,
                     CACHE_FILE,
                     TARGET_CACHE_FILE,
                     SCALER_JSON_FILE,
@@ -2102,7 +2228,8 @@ def prepare_data(
                 remaining_stale = [
                     f
                     for f in [
-                        META_FILE,
+                        META_JSON_FILE,
+                        META_PKL_FILE,
                         CACHE_FILE,
                         TARGET_CACHE_FILE,
                         SCALER_JSON_FILE,
@@ -2131,15 +2258,18 @@ def prepare_data(
                         f"CRITICAL: Data file not found: {args.data_path}"
                     )
 
-                # HDF5/MAT stream slices; NPZ materializes its compressed arrays.
-                # All load_mmap() methods return a common data handle.
+                # HDF5/MAT stream slices; NPZ keeps per-sample sparse arrays lazy
+                # so large sparse archives stream chunk-by-chunk into the memmap.
                 _lazy_handle = None
                 try:
-                    source = get_data_source(
-                        data_format, allow_pickle=getattr(args, "allow_pickle", False)
-                    )
+                    source = get_data_source(data_format, allow_pickle=allow_pickle)
                     if hasattr(source, "load_mmap"):
-                        _lazy_handle = source.load_mmap(args.data_path)
+                        if isinstance(source, NPZSource):
+                            _lazy_handle = source.load_mmap(
+                                args.data_path, keep_sparse=True
+                            )
+                        else:
+                            _lazy_handle = source.load_mmap(args.data_path)
                         inp, outp = _lazy_handle.inputs, _lazy_handle.outputs
                         logger.info(
                             "   Loading NPZ arrays into host memory before caching"
@@ -2394,14 +2524,11 @@ def prepare_data(
                             _close_memmap(target_fp)
                             del target_fp
 
-                    # Write META_FILE LAST as completion sentinel.
+                    # Write META_JSON_FILE LAST as completion sentinel.
                     _cache_meta["cache_complete"] = True
-                    meta_tmp_file = f"{META_FILE}.tmp"
-                    with open(meta_tmp_file, "wb") as f:
-                        pickle.dump(_cache_meta, f)
-                        f.flush()
-                        os.fsync(f.fileno())
-                    os.replace(meta_tmp_file, META_FILE)
+                    _atomic_json_dump(_cache_meta, META_JSON_FILE)
+                    with contextlib.suppress(OSError):
+                        Path(META_PKL_FILE).unlink(missing_ok=True)
 
                 finally:
                     if _lazy_handle is not None:
@@ -2441,7 +2568,7 @@ def prepare_data(
             while not (
                 os.path.exists(CACHE_FILE)
                 and find_scaler_path(cache_dir) is not None
-                and os.path.exists(META_FILE)
+                and os.path.exists(META_JSON_FILE)
             ):
                 if os.path.exists(ERROR_FILE):
                     try:
@@ -2476,17 +2603,21 @@ def prepare_data(
     # ==========================================================================
     wait_for_everyone(accelerator)
 
-    # Load metadata
-    with open(META_FILE, "rb") as f:
-        meta = pickle.load(f)
-        full_shape = meta["shape"]
-        out_dim = meta["out_dim"]
-        target_shape = tuple(meta.get("target_shape", (out_dim,)))
-        output_kind = meta.get("output_kind", "vector")
+    # Load metadata (prefers safe data_metadata.json; legacy .pkl gated by allow_pickle)
+    meta = _load_data_metadata(cache_dir, allow_pickle=allow_pickle)
+    if meta is None:
+        raise RuntimeError(
+            f"Cache metadata is missing: {META_JSON_FILE}. Remove the output cache "
+            "directory and rerun training."
+        )
+    full_shape = tuple(meta["shape"])
+    out_dim = int(meta["out_dim"])
+    target_shape = tuple(meta.get("target_shape", (out_dim,)))
+    output_kind = meta.get("output_kind", "vector")
 
     if not meta.get("cache_complete", False):
         raise RuntimeError(
-            f"Cache metadata is incomplete: {META_FILE}. Remove the output cache "
+            f"Cache metadata is incomplete: {META_JSON_FILE}. Remove the output cache "
             "directory and rerun training."
         )
     expected_input_bytes = math.prod(full_shape) * np.dtype(np.float32).itemsize
@@ -2510,7 +2641,7 @@ def prepare_data(
             )
 
     # Load and validate scaler
-    scaler, _ = load_scaler(cache_dir)
+    scaler, _ = _load_scaler_with_trust(cache_dir, allow_pickle=allow_pickle)
     if scaler is None or not hasattr(scaler, "scale_") or scaler.scale_ is None:
         raise RuntimeError("CRITICAL: Scaler is not properly fitted (scale_ is None)")
 
@@ -2546,14 +2677,24 @@ def prepare_data(
     )
 
     # Create datasets
-    dataset_kwargs = {}
-    if output_kind == "field":
-        dataset_kwargs = {
-            "target_memmap_path": TARGET_CACHE_FILE,
-            "target_shape": target_shape,
-        }
-    tr_ds = MemmapDataset(CACHE_FILE, y_tensor, full_shape, tr_idx, **dataset_kwargs)
-    val_ds = MemmapDataset(CACHE_FILE, y_tensor, full_shape, val_idx, **dataset_kwargs)
+    target_mmap = TARGET_CACHE_FILE if output_kind == "field" else None
+    target_mmap_shape = target_shape if output_kind == "field" else None
+    tr_ds = MemmapDataset(
+        CACHE_FILE,
+        y_tensor,
+        full_shape,
+        tr_idx,
+        target_memmap_path=target_mmap,
+        target_shape=target_mmap_shape,
+    )
+    val_ds = MemmapDataset(
+        CACHE_FILE,
+        y_tensor,
+        full_shape,
+        val_idx,
+        target_memmap_path=target_mmap,
+        target_shape=target_mmap_shape,
+    )
 
     # Create DataLoaders with thread-safe configuration
     loader_kwargs = {

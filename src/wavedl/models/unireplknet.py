@@ -31,6 +31,8 @@ Author: Ductho Le (ductho.le@outlook.com)
 """
 
 import copy
+import warnings
+from numbers import Integral
 from typing import Any, ClassVar
 
 import torch
@@ -149,7 +151,7 @@ class UniRepLKNetBlock(nn.Module):
     UniRepLKNet block with large kernel convolution, SE attention, and GRN.
 
     Architecture:
-        Input → LargeKernelConv → LayerNorm → SE → Linear → GELU → GRN → Linear → Residual
+        Input → LargeKernelConv → SE → LayerNorm → Linear → GELU → GRN → Linear → Residual
 
     This combines the effective receptive field of large kernels with the
     feature recalibration of SE attention and the inter-channel competition
@@ -184,7 +186,7 @@ class UniRepLKNetBlock(nn.Module):
         hidden_dim = int(dim * mlp_ratio)
         self.pwconv1 = nn.Linear(dim, hidden_dim)
         self.act = nn.GELU()
-        self.grn = GRN(hidden_dim)
+        self.grn = GRN(hidden_dim, channels_last=True)
         self.pwconv2 = nn.Linear(hidden_dim, dim)
 
         # Stochastic depth
@@ -217,18 +219,12 @@ class UniRepLKNetBlock(nn.Module):
         # SE attention (channels-first)
         x = self.se(x)
 
-        # LayerNorm + MLP (channels-last)
+        # LayerNorm + MLP + channels-last GRN
         x = self._to_channels_last(x)
         x = self.norm(x)
         x = self.pwconv1(x)
         x = self.act(x)
-
-        # GRN (channels-first)
-        x = self._to_channels_first(x)
         x = self.grn(x)
-
-        # Final projection (channels-last)
-        x = self._to_channels_last(x)
         x = self.pwconv2(x)
         x = self._to_channels_first(x)
 
@@ -267,28 +263,44 @@ class UniRepLKNetBase(BaseModel):
         dropout_rate: float = 0.3,
         **kwargs,
     ):
-        super().__init__(in_shape, out_size)
+        super().__init__(in_shape, out_size, in_channels=kwargs.get("in_channels"))
 
         drop_path_rate = validate_drop_path_rate(drop_path_rate)
         dropout_rate = validate_dropout_rate(dropout_rate)
 
-        self.dim = len(self.in_shape)
-        self.depths = list(depths)
-        self.dims = list(dims)
+        if isinstance(depths, (str, bytes)) or isinstance(dims, (str, bytes)):
+            raise ValueError(
+                f"depths ({depths!r}) and dims ({dims!r}) must be non-empty integer lists of equal length with positive values."
+            )
+        try:
+            depths_list = list(depths)
+            dims_list = list(dims)
+        except TypeError as exc:
+            raise ValueError(
+                f"depths ({depths!r}) and dims ({dims!r}) must be non-empty integer lists of equal length with positive values."
+            ) from exc
 
         if (
-            not depths
-            or len(depths) != len(dims)
+            not depths_list
+            or len(depths_list) != len(dims_list)
             or any(
-                isinstance(d, bool) or not isinstance(d, int) or d <= 0 for d in depths
+                isinstance(d, bool) or not isinstance(d, Integral) or d <= 0
+                for d in depths_list
             )
             or any(
-                isinstance(c, bool) or not isinstance(c, int) or c <= 0 for c in dims
+                isinstance(c, bool) or not isinstance(c, Integral) or c <= 0
+                for c in dims_list
             )
         ):
             raise ValueError(
                 f"depths ({depths!r}) and dims ({dims!r}) must be non-empty integer lists of equal length with positive values."
             )
+
+        depths = [int(d) for d in depths_list]
+        dims = [int(c) for c in dims_list]
+        self.dim = len(self.in_shape)
+        self.depths = depths
+        self.dims = dims
 
         # Validate minimum spatial size (matches ConvNeXt/ConvNeXtV2 siblings):
         # stem stride-4 × (len(depths)-1) stride-2 downsamplers.
@@ -304,16 +316,53 @@ class UniRepLKNetBase(BaseModel):
 
         # Keep defaults dimension-independent for legacy checkpoint compatibility.
         # Callers can explicitly select smaller kernels for lower-cost 3D models.
+        explicit_kernels = kernel_sizes is not None
         if kernel_sizes is None:
-            kernel_sizes = [31, 29, 17, 13]
+            raw_kernels = [31, 29, 17, 13]
+        elif isinstance(kernel_sizes, (str, bytes)):
+            raise ValueError(
+                f"kernel_sizes must be a list of {len(depths)} positive odd integers, got {kernel_sizes!r}"
+            )
+        else:
+            try:
+                raw_kernels = list(kernel_sizes)
+            except TypeError as exc:
+                raise ValueError(
+                    f"kernel_sizes must be a list of {len(depths)} positive odd integers, got {kernel_sizes!r}"
+                ) from exc
 
-        if len(kernel_sizes) != len(depths) or any(
-            isinstance(k, bool) or not isinstance(k, int) or k < 1 or k % 2 == 0
-            for k in kernel_sizes
+        if len(raw_kernels) != len(depths) or any(
+            isinstance(k, bool) or not isinstance(k, Integral) or k < 1 or k % 2 == 0
+            for k in raw_kernels
         ):
             raise ValueError(
                 f"kernel_sizes must be a list of {len(depths)} positive odd integers, got {kernel_sizes!r}"
             )
+
+        # Only widen default kernels for 1D; preserve explicit caller kernel_sizes verbatim.
+        effective_kernels = [
+            min(int(k) * 2 - 1, 63)
+            if (self.dim == 1 and not explicit_kernels)
+            else int(k)
+            for k in raw_kernels
+        ]
+        self.kernel_sizes = effective_kernels
+
+        if self.dim == 3:
+            oversized = []
+            for i, k in enumerate(effective_kernels):
+                stage_min_spatial = min(s // (4 * (2**i)) for s in self.in_shape)
+                if k > stage_min_spatial:
+                    oversized.append((i, k, stage_min_spatial))
+            if oversized:
+                warnings.warn(
+                    f"3D UniRepLKNet has kernel sizes larger than stage spatial dims "
+                    f"(stage, kernel, min_spatial): {oversized}. Large 3D depthwise "
+                    f"kernels incur O(k^3) parameters/MACs; consider passing smaller "
+                    f"kernel_sizes (e.g. [7, 7, 5, 3]).",
+                    UserWarning,
+                    stacklevel=2,
+                )
 
         Conv = get_conv_layer(self.dim)
         Pool = get_pool_layer(self.dim)
@@ -324,8 +373,13 @@ class UniRepLKNetBase(BaseModel):
             LayerNormNd(dims[0], self.dim),
         )
 
-        # Stochastic depth decay
-        dp_rates = [x.item() for x in torch.linspace(0, drop_path_rate, sum(depths))]
+        # Stochastic depth decay (pure Python for meta-device compatibility)
+        total_blocks = sum(depths)
+        dp_rates = (
+            [drop_path_rate * idx / (total_blocks - 1) for idx in range(total_blocks)]
+            if total_blocks > 1
+            else [0.0]
+        )
 
         # Build stages
         self.stages = nn.ModuleList()
@@ -333,11 +387,7 @@ class UniRepLKNetBase(BaseModel):
         cur = 0
 
         for i in range(len(depths)):
-            # Adjust kernel size for 1D (can use larger kernels)
-            # Ensure kernel size is always odd for proper same-padding
-            kernel_size = kernel_sizes[i]
-            if self.dim == 1:
-                kernel_size = min(kernel_size * 2 - 1, 63)  # Keep odd for 1D
+            kernel_size = effective_kernels[i]
 
             stage = nn.Sequential(
                 *[
@@ -453,10 +503,15 @@ class UniRepLKNetTiny(UniRepLKNetBase):
     }
 
     def __init__(self, in_shape: SpatialShape, out_size: int, **kwargs):
+        defaults = {
+            k: v
+            for k, v in copy.deepcopy(self._variant_defaults).items()
+            if k != "kernel_sizes"
+        }
         super().__init__(
             in_shape=in_shape,
             out_size=out_size,
-            **{**copy.deepcopy(self._variant_defaults), **kwargs},
+            **{**defaults, **kwargs},
         )
 
     def __repr__(self) -> str:
@@ -483,10 +538,15 @@ class UniRepLKNetSmall(UniRepLKNetBase):
     }
 
     def __init__(self, in_shape: SpatialShape, out_size: int, **kwargs):
+        defaults = {
+            k: v
+            for k, v in copy.deepcopy(self._variant_defaults).items()
+            if k != "kernel_sizes"
+        }
         super().__init__(
             in_shape=in_shape,
             out_size=out_size,
-            **{**copy.deepcopy(self._variant_defaults), **kwargs},
+            **{**defaults, **kwargs},
         )
 
     def __repr__(self) -> str:
@@ -513,10 +573,15 @@ class UniRepLKNetBaseLarge(UniRepLKNetBase):
     }
 
     def __init__(self, in_shape: SpatialShape, out_size: int, **kwargs):
+        defaults = {
+            k: v
+            for k, v in copy.deepcopy(self._variant_defaults).items()
+            if k != "kernel_sizes"
+        }
         super().__init__(
             in_shape=in_shape,
             out_size=out_size,
-            **{**copy.deepcopy(self._variant_defaults), **kwargs},
+            **{**defaults, **kwargs},
         )
 
     def __repr__(self) -> str:

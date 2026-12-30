@@ -22,23 +22,46 @@ Author: Ductho Le (ductho.le@outlook.com)
 """
 
 import copy
+from math import isfinite
+from numbers import Integral
 from typing import Any, ClassVar
 
 import torch
 import torch.nn as nn
 
-from wavedl.models.base import BaseModel, SpatialShape
+from wavedl.models._pretrained_utils import (
+    SingletonSafeBatchNorm1d,
+    SingletonSafeBatchNorm2d,
+    SingletonSafeBatchNorm3d,
+    make_batchnorm_singleton_safe,
+)
+from wavedl.models.base import BaseModel, SpatialShape, validate_dropout_rate
 from wavedl.models.registry import register_model
 
 
 def _get_layers(dim: int):
     """Get dimension-appropriate layer classes."""
     if dim == 1:
-        return nn.Conv1d, nn.BatchNorm1d, nn.AvgPool1d, nn.AdaptiveAvgPool1d
+        return (
+            nn.Conv1d,
+            SingletonSafeBatchNorm1d,
+            nn.AvgPool1d,
+            nn.AdaptiveAvgPool1d,
+        )
     elif dim == 2:
-        return nn.Conv2d, nn.BatchNorm2d, nn.AvgPool2d, nn.AdaptiveAvgPool2d
+        return (
+            nn.Conv2d,
+            SingletonSafeBatchNorm2d,
+            nn.AvgPool2d,
+            nn.AdaptiveAvgPool2d,
+        )
     elif dim == 3:
-        return nn.Conv3d, nn.BatchNorm3d, nn.AvgPool3d, nn.AdaptiveAvgPool3d
+        return (
+            nn.Conv3d,
+            SingletonSafeBatchNorm3d,
+            nn.AvgPool3d,
+            nn.AdaptiveAvgPool3d,
+        )
     else:
         raise ValueError(f"Unsupported dimensionality: {dim}D")
 
@@ -153,15 +176,26 @@ class DenseNetBase(BaseModel):
         dropout_rate: float = 0.1,
         **kwargs,
     ):
-        super().__init__(in_shape, out_size)
+        super().__init__(in_shape, out_size, in_channels=kwargs.get("in_channels"))
 
-        if not block_config or any(
-            isinstance(n, bool) or not isinstance(n, int) or n <= 0
-            for n in block_config
+        if isinstance(block_config, (str, bytes)):
+            raise ValueError(
+                f"block_config must be a non-empty list of positive integers, got {block_config!r}"
+            )
+        try:
+            block_config_list = list(block_config)
+        except TypeError as exc:
+            raise ValueError(
+                f"block_config must be a non-empty list of positive integers, got {block_config!r}"
+            ) from exc
+        if not block_config_list or any(
+            isinstance(n, bool) or not isinstance(n, Integral) or n <= 0
+            for n in block_config_list
         ):
             raise ValueError(
                 f"block_config must be a non-empty list of positive integers, got {block_config!r}"
             )
+        block_config = [int(n) for n in block_config_list]
         for param_name, param_val in (
             ("growth_rate", growth_rate),
             ("num_init_features", num_init_features),
@@ -169,14 +203,24 @@ class DenseNetBase(BaseModel):
         ):
             if (
                 isinstance(param_val, bool)
-                or not isinstance(param_val, int)
+                or not isinstance(param_val, Integral)
                 or param_val <= 0
             ):
                 raise ValueError(
                     f"{param_name} must be a positive integer, got {param_val!r}"
                 )
-        if not (0.0 < compression <= 1.0):
+        growth_rate = int(growth_rate)
+        num_init_features = int(num_init_features)
+        bn_size = int(bn_size)
+        if (
+            isinstance(compression, bool)
+            or not isinstance(compression, (int, float))
+            or not isfinite(compression)
+            or not (0.0 < float(compression) <= 1.0)
+        ):
             raise ValueError(f"compression must be in (0, 1], got {compression!r}")
+        compression = float(compression)
+        dropout_rate = validate_dropout_rate(dropout_rate)
 
         min_size = max(1, (1 << (len(block_config) + 1)) - 3)
         for i, s in enumerate(self.in_shape):
@@ -383,7 +427,7 @@ class DenseNet121Pretrained(BaseModel):
         freeze_backbone: bool = False,
         **kwargs,
     ):
-        super().__init__(in_shape, out_size)
+        super().__init__(in_shape, out_size, in_channels=kwargs.get("in_channels"))
 
         if not DENSENET_PRETRAINED_AVAILABLE:
             raise ImportError(
@@ -404,6 +448,7 @@ class DenseNet121Pretrained(BaseModel):
                     f"Pretrained DenseNet requires each spatial axis >= {min_size}, "
                     f"but axis {i} has size {s}."
                 )
+        dropout_rate = validate_dropout_rate(dropout_rate)
 
         self.pretrained = pretrained
         self.dropout_rate = dropout_rate
@@ -431,6 +476,7 @@ class DenseNet121Pretrained(BaseModel):
         adapt_first_conv_for_single_channel(
             self.backbone, "features.conv0", pretrained=pretrained
         )
+        make_batchnorm_singleton_safe(self.backbone)
 
         if freeze_backbone:
             self._freeze_backbone()

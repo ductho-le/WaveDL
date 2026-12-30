@@ -126,13 +126,14 @@ def test_training_rejects_nonfinite_data_before_completing_cache(tmp_path, key):
         prepare_data(
             args, logging.getLogger(__name__), _CPUAccelerator(), str(tmp_path)
         )
+    assert not (tmp_path / "data_metadata.json").exists()
     assert not (tmp_path / "data_metadata.pkl").exists()
 
 
 def test_matlab_sparse_inference_supports_group_inputs(tmp_path):
     source = tmp_path / "sparse.mat"
     original = np.arange(12).reshape(4, 3)
-    sparse = csc_matrix(original.T)
+    sparse = csc_matrix(original)
     with h5py.File(source, "w") as file:
         group = file.create_group("X")
         group["data"], group["ir"], group["jc"] = (

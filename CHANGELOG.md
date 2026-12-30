@@ -5,6 +5,27 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.1] - 2026-12-30
+
+### Added
+
+- **Resumable & parallel cross-validation**: Add automatic fold and epoch resumption via `fold_results.json` and `resume_state.pt` with `weights_only=True`, persisted `GradScaler` and RNG states, config and split fingerprint checks, and `--fresh` reset; add `SIGUSR1` preemption checkpointing with exit code `75`, parallel single-fold runs via `WAVEDL_CV_FOLD=1..K` with atomic writes and 0-based `seed + fold` seeding, CUDA `--compile` with fold/PID-isolated caches, 2D CUDA `channels_last`, lazy HDF5/MAT v7.3 and sparse-NPZ (`keep_sparse=True`) CV streaming, and physical-unit RMSE and MAPE reporting
+- **Safe cache metadata**: Store memmap dataset cache metadata as atomic JSON in `data_metadata.json` instead of `data_metadata.pkl`
+- **Remote WaveDL Studio hardening**: Add `--allowed-hosts` (IPv4 and IPv6) and a terminal-printed remote session token entered through a browser prompt (`sessionStorage`) under `--allow-remote`
+- **Static type checking**: Configure `[tool.mypy]` in `pyproject.toml`, add `mypy>=1.14.0` to `[project.optional-dependencies].dev`, and run `mypy src/wavedl` in `.github/workflows/test.yml`
+
+### Changed
+
+- **Explicit opt-in for legacy `.pkl` files**: Reject legacy v1.x `training_meta.pkl`, `scaler.pkl`, and cache `data_metadata.pkl` by default unless `--allow_pickle` (`allow_pickle=True`) is passed; new runs write JSON metadata and `--fresh` archives legacy `.pkl` checkpoint directories without unpickling them
+- **Remote WaveDL Studio authentication**: Stop embedding `SESSION_TOKEN` in `GET /` HTML under `--allow-remote` and require `--allowed-hosts` for wildcard `--host 0.0.0.0` or `::` binds; default loopback `127.0.0.1` behavior stays unchanged
+
+### Fixed
+
+- **Models & numerics**: Upgrade `S4D` to v2 with a non-zero normal `input_proj.bias` (`std=0.1`), ZOH discretization `B_bar = (exp(dt * A) - 1) / A`, per-channel `log_dt`, ONNX opset-17 `expm1` fallback, and `s4d_version` v1 checkpoint compatibility; initialize `Mamba` `dt_proj` bias to inverse-softplus log-uniform `[0.001, 0.1]` and expose `chunk_size` in `--model_kwargs`; cap `compute_num_groups()` at `<= C // 2` for `C > 1` and wrap all 9 BatchNorm backbone families with `SingletonSafeBatchNorm1d`/`2d`/`3d`; add checkpoint-compatible channels-last `GRN` in `ConvNeXt V2` and `UniRepLKNet`; enforce `validate_dropout_rate()` across all 74 models, strict `build_model()`/`BaseModel` kwarg and `in_channels` validation, and `ResNet` `block` argument order; support `torch.device("meta")` `dp_rates`, explicit 1D `UniRepLKNet` `kernel_sizes`, `MaxViT`/`CaFormer`/`FastViT` `num_features` lookup and `MaxViT` large-grid scaling warnings, and `adapt_input_channels(C>1)` plus `ModuleDict` handling
+- **Training, DDP, ONNX & HPO**: Back off `GradScaler` on FP16 partial-window overflow and remove redundant per-step pre-clip GPU syncs and collectives; broadcast rank-0 errors around startup recovery, `--fresh`, auto-resume, and staged saves, and switch `--save_every` periodic checkpoints to atomic staged writes; fix auto-resume tie-breaking, epoch-filtered `training_history.csv` recovery, empty DataLoader guards, `float64` validation scoring, per-channel ONNX `atol_arr`, atomic streaming `predictions.csv`, scaler JSON moment/shape and `np.bool_` validation, HPO 3D/4D `--input_channels 1` alignment and `train_single_trial()` cleanup, `OneCycleLR` `momentum=0.0`, forced `gloo` backend for CPU `torchrun` on MPI-compiled PyTorch builds, and POSIX/Windows `SIGINT`/`SIGBREAK` launcher and emergency-save signal handling
+- **Data, math & constraints**: Add reversed multi-axis tuple indexing to `_TransposedH5Dataset`, remove erroneous `.T` on MAT v7.3 sparse loads, fix `_load_mat_for_test` `MATLAB_sparse` counts and all-zero sparse groups, and pass `keep_sparse=True` for NPZ in `prepare_data()` and `_fit_resume_scaler()`; chunk `SpatialTargetScaler` `transform()` and `inverse_transform()` in bounded `float64` slices and add finite checks to `_Float64StandardScaler`; enforce `max_samples`, empty-slice handling, and sorted scaler fitting on `.txt` manifests; bound `_safe_pow` backward lanes, validate `clamp`/AST constraints, and preserve `float64` constraint denormalization; lower constant-channel std floors in `metrics.py` to `max(finfo(float64).tiny, 1e-14 * |mean|)` for tiny non-constant targets and guard training-curve log axes for non-positive values
+- **WaveDL Studio, ops & typing**: Add POSIX process-group (`_pgid`) and Windows `taskkill /T` teardown with `selectors` orphan reaping and `SIGTERM`/`SIGHUP` shutdown handlers; enforce `--restrict-workspace` across launched YAML path keys and file-path `import_modules`, fix non-loopback hostname-bind `403` errors, add `tiff` plot format support, fix `#f_cv` blur clamping, reset stale `model_kwargs`, and harden recursive YAML flow serialization and stdlib YAML 1.1 booleans; add 7 GUI YAML aliases in `config.py` and exclude runtime keys in `save_config()`; fix `smoke_installed.py` Windows executable lookup via `shutil.which`, pin all 7 GitHub Actions to verified 40-char commit SHAs, move pre-commit `clean-cache` to the `manual` stage, narrow it to preserve `.hf_cache`/`.torch_cache`/`.local`/`*.egg-info`, drop `--unsafe` from `check-yaml`, scope `pyproject.toml` pytest `filterwarnings` to third-party packages, and resolve all static typing errors across `src/wavedl` (`mypy src/wavedl` exits 0)
+
 ## [2.0.0] - 2026-11-22
 
 ### Added
@@ -544,7 +565,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Example configurations and training scripts
 - MIT License and citation file
 
-[Unreleased]: https://github.com/ductho-le/WaveDL/compare/v2.0.0...HEAD
+[Unreleased]: https://github.com/ductho-le/WaveDL/compare/v2.0.1...HEAD
+[2.0.1]: https://github.com/ductho-le/WaveDL/compare/v2.0.0...v2.0.1
 [2.0.0]: https://github.com/ductho-le/WaveDL/compare/v1.9.0...v2.0.0
 [1.9.0]: https://github.com/ductho-le/WaveDL/compare/v1.8.1...v1.9.0
 [1.8.1]: https://github.com/ductho-le/WaveDL/compare/v1.8.0...v1.8.1

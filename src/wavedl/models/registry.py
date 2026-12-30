@@ -164,6 +164,38 @@ def build_model(
         model = build_model("cnn", in_shape=(64, 128, 128), out_size=5) # 3D
     """
     ModelClass = get_model(name)
+    if kwargs:
+        get_defaults = getattr(ModelClass, "get_default_config", None)
+        defaults = get_defaults() if callable(get_defaults) else {}
+        sig_params = {
+            key
+            for key, param in signature(ModelClass).parameters.items()
+            if param.kind in (Parameter.POSITIONAL_OR_KEYWORD, Parameter.KEYWORD_ONLY)
+            and not key.startswith("_")
+        }
+        model_params = set(defaults) | sig_params
+        allowed = (model_params | {"in_channels", "out_shape", "pretrained"}) - {
+            "in_shape",
+            "out_size",
+        }
+        unknown = sorted(kwargs.keys() - allowed)
+        if unknown:
+            raise ValueError(
+                f"Unknown kwargs for model '{name}': {', '.join(unknown)}. "
+                f"Allowed keys: {', '.join(sorted(allowed)) or 'none'}."
+            )
+        if kwargs.get("pretrained") and "pretrained" not in model_params:
+            raise ValueError(
+                f"Model '{name}' does not support pretrained=True (no pretrained weights available)."
+            )
+        if (
+            kwargs.get("out_shape") is not None
+            and "out_shape" not in model_params
+            and not getattr(ModelClass, "supports_spatial_output", False)
+        ):
+            raise ValueError(
+                f"Model '{name}' does not support spatial output 'out_shape'."
+            )
     if "in_channels" in kwargs:
         in_channels = kwargs["in_channels"]
         if (

@@ -181,7 +181,7 @@ class TCNBase(BaseModel):
             kernel_size: Convolution kernel size (default: 3)
             dropout_rate: Dropout rate (default: 0.1)
         """
-        super().__init__(in_shape, out_size)
+        super().__init__(in_shape, out_size, in_channels=kwargs.get("in_channels"))
 
         if len(self.in_shape) != 1:
             raise ValueError(
@@ -189,16 +189,26 @@ class TCNBase(BaseModel):
                 "For 2D/3D data, use ResNet, EfficientNet, or Swin."
             )
 
-        if not num_channels or any(
+        if isinstance(num_channels, (str, bytes)):
+            raise ValueError(
+                f"num_channels must be a non-empty list of positive integers, got {num_channels!r}"
+            )
+        try:
+            channels_list = list(num_channels)
+        except TypeError as exc:
+            raise ValueError(
+                f"num_channels must be a non-empty list of positive integers, got {num_channels!r}"
+            ) from exc
+        if not channels_list or any(
             isinstance(c, bool) or not isinstance(c, Integral) or c <= 0
-            for c in num_channels
+            for c in channels_list
         ):
             raise ValueError(
                 f"num_channels must be a non-empty list of positive integers, got {num_channels!r}"
             )
         if (
             isinstance(kernel_size, bool)
-            or not isinstance(kernel_size, Integral)
+            or not isinstance(kernel_size, (int, Integral))
             or kernel_size < 1
         ):
             raise ValueError(
@@ -206,7 +216,7 @@ class TCNBase(BaseModel):
             )
         dropout_rate = validate_dropout_rate(dropout_rate)
 
-        self.num_channels = [int(c) for c in num_channels]
+        self.num_channels = [int(c) for c in channels_list]
         self.kernel_size = int(kernel_size)
         self.dropout_rate = dropout_rate
 
@@ -228,7 +238,7 @@ class TCNBase(BaseModel):
         self.global_pool = nn.AdaptiveAvgPool1d(1)
 
         # Regression head
-        final_channels = num_channels[-1]
+        final_channels = self.num_channels[-1]
         self.head = nn.Sequential(
             nn.Dropout(dropout_rate),
             nn.Linear(final_channels, 256),

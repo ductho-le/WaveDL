@@ -87,6 +87,7 @@ dev = [
     "pytest>=7.0.0",
     "pytest-xdist>=3.5.0",
     "ruff==0.14.10",  # Match CI and pre-commit formatting
+    "mypy>=1.14.0",
     "pre-commit>=3.5.0",
     "build>=1.3.0",
     "twine>=6.2.0",
@@ -223,7 +224,58 @@ markers = [
     "integration: marks integration tests",
 ]
 filterwarnings = [
-    "ignore::DeprecationWarning",
-    "ignore::PendingDeprecationWarning",
-    "ignore::UserWarning",
+    "ignore::DeprecationWarning:(sklearn|timm|torchvision|scipy|pydantic|optuna|wandb|onnx|onnxscript|pkg_resources|matplotlib).*",
+    "ignore::PendingDeprecationWarning:(sklearn|timm|torchvision|scipy|pydantic|optuna|wandb|onnx|onnxscript).*",
+    "ignore::UserWarning:(pydantic|accelerate|transformers|timm|optuna|matplotlib).*",
 ]
+
+# ============================================================================
+# Mypy Configuration - Static Type Checking
+# ============================================================================
+
+[tool.mypy]
+python_version = "3.11"
+warn_unused_ignores = true
+warn_redundant_casts = true
+no_implicit_optional = true
+
+[[tool.mypy.overrides]]
+module = [
+    "accelerate",
+    "accelerate.*",
+    "h5py",
+    "h5py.*",
+    "matplotlib",
+    "matplotlib.*",
+    "mpl_toolkits",
+    "mpl_toolkits.*",
+    "onnx",
+    "onnx.*",
+    "onnxruntime",
+    "onnxruntime.*",
+    "onnxscript",
+    "onnxscript.*",
+    "optuna",
+    "optuna.*",
+    "pandas",
+    "pandas.*",
+    "safetensors",
+    "safetensors.*",
+    "scipy",
+    "scipy.*",
+    "sklearn",
+    "sklearn.*",
+    "timm",
+    "timm.*",
+    "torchvision",
+    "torchvision.*",
+    "tqdm",
+    "tqdm.*",
+    "triton",
+    "triton.*",
+    "wandb",
+    "wandb.*",
+    "yaml",
+    "yaml.*",
+]
+ignore_missing_imports = true

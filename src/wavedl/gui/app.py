@@ -20,11 +20,13 @@ import codecs
 import contextlib
 import datetime
 import hmac
+import ipaddress
 import json
 import math
 import os
 import re
 import secrets
+import selectors
 import shutil
 import signal
 import socket
@@ -42,13 +44,15 @@ from pathlib import Path
 from typing import Any
 
 
+_pyyaml: Any
+_GuiSafeLoader: type[Any] | None
 try:
-    import yaml as _pyyaml
+    import yaml as _yaml_mod
 
-    class _GuiSafeLoader(_pyyaml.SafeLoader):
+    class _GuiSafeLoaderImpl(_yaml_mod.SafeLoader):
         """YAML SafeLoader supporting YAML 1.2 scientific notation (e.g., 1e-4)."""
 
-    _GuiSafeLoader.add_implicit_resolver(
+    _GuiSafeLoaderImpl.add_implicit_resolver(
         "tag:yaml.org,2002:float",
         re.compile(
             r"""^(?:
@@ -62,15 +66,19 @@ try:
         ),
         list("-+0123456789."),
     )
+    _pyyaml = _yaml_mod
+    _GuiSafeLoader = _GuiSafeLoaderImpl
 except ImportError:
     _pyyaml = None
-    _GuiSafeLoader = None  # type: ignore[assignment,misc]
+    _GuiSafeLoader = None
 
 
 GUI_DIR = Path(__file__).resolve().parent
-WORKSPACE_ROOT = Path.cwd()
+WORKSPACE_ROOT = Path.cwd().resolve()
 DEFAULT_CONFIG_PATH = WORKSPACE_ROOT / "config.yaml"
 RESTRICT_WORKSPACE = False
+ALLOW_REMOTE = False
+ALLOWED_HOSTS: set[str] = set()
 SESSION_TOKEN = secrets.token_urlsafe(32)
 
 # Mirror wavedl.utils.config._KNOWN_CONFIG_SECTIONS without importing ML packages.
@@ -283,14 +291,64 @@ def _split_yaml_flow_items(inner: str) -> list[str]:
     return parts
 
 
+def _split_yaml_key_value(line: str) -> tuple[str, str] | None:
+    """Split a YAML ``key: value`` entry on the first unquoted colon."""
+    in_single = False
+    in_double = False
+    escaped = False
+    i = 0
+    n = len(line)
+    while i < n:
+        ch = line[i]
+        if in_double:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_double = False
+        elif in_single:
+            if ch == "'":
+                if i + 1 < n and line[i + 1] == "'":
+                    i += 1
+                else:
+                    in_single = False
+        else:
+            if ch == '"':
+                in_double = True
+            elif ch == "'":
+                in_single = True
+            elif ch == ":" and (i + 1 == n or line[i + 1].isspace()):
+                return line[:i].strip(), line[i + 1 :].strip()
+        i += 1
+    return None
+
+
+def _unquote_yaml_key(raw_key: str) -> str:
+    """Unquote a YAML mapping key when wrapped in single or double quotes."""
+    k = raw_key.strip()
+    if k.startswith('"') and k.endswith('"') and len(k) >= 2:
+        try:
+            parsed = json.loads(k)
+            if isinstance(parsed, str):
+                return parsed
+        except Exception:
+            pass
+        return k[1:-1]
+    if k.startswith("'") and k.endswith("'") and len(k) >= 2:
+        return k[1:-1].replace("''", "'")
+    return k
+
+
 def _parse_yaml_scalar(raw: str) -> Any:
     """Parse a scalar or inline list value from YAML text using stdlib only."""
     val = raw.strip()
-    if val == "" or val.lower() in ("null", "~"):
+    low = val.lower()
+    if low == "" or low in ("null", "~"):
         return None
-    if val.lower() == "true":
+    if low in ("true", "yes", "on"):
         return True
-    if val.lower() == "false":
+    if low in ("false", "no", "off"):
         return False
     if val.startswith('"') and val.endswith('"') and len(val) >= 2:
         try:
@@ -331,10 +389,14 @@ def _parse_yaml_scalar(raw: str) -> Any:
             pass
         mapping: dict[str, Any] = {}
         for part in _split_yaml_flow_items(inner):
-            if ":" not in part:
-                raise ValueError(f"Invalid YAML flow mapping entry: {part}")
-            k_part, v_part = part.split(":", 1)
-            mapping[str(_parse_yaml_scalar(k_part))] = _parse_yaml_scalar(v_part)
+            kv = _split_yaml_key_value(part)
+            if kv is None:
+                if ":" not in part:
+                    raise ValueError(f"Invalid YAML flow mapping entry: {part}")
+                k_part, v_part = part.split(":", 1)
+            else:
+                k_part, v_part = kv
+            mapping[_unquote_yaml_key(k_part)] = _parse_yaml_scalar(v_part)
         return mapping
     try:
         return int(val)
@@ -391,21 +453,22 @@ def parse_yaml_text(text: str) -> dict[str, Any]:
         indent = len(cleaned) - len(cleaned.lstrip(" "))
         stripped = cleaned.strip()
         if stripped.startswith("- ") or stripped == "-":
-            if current_list_target is not None:
-                container, list_key = current_list_target
-                item_raw = stripped[2:] if stripped.startswith("- ") else ""
-                existing = container.get(list_key)
-                if isinstance(existing, dict) and not existing:
-                    container[list_key] = []
-                container.setdefault(list_key, []).append(_parse_yaml_scalar(item_raw))
+            if current_list_target is None:
+                raise ValueError("YAML root must be a key-value mapping.")
+            container, list_key = current_list_target
+            item_raw = stripped[2:] if stripped.startswith("- ") else ""
+            existing = container.get(list_key)
+            if isinstance(existing, dict) and not existing:
+                container[list_key] = []
+            container.setdefault(list_key, []).append(_parse_yaml_scalar(item_raw))
             continue
-        if ":" not in stripped:
+        kv = _split_yaml_key_value(stripped)
+        if kv is None:
             raise ValueError(f"Invalid YAML line: {raw_line}")
         while prefix_stack and indent <= prefix_stack[-1][0]:
             prefix_stack.pop()
-        key_part, val_part = stripped.split(":", 1)
-        key = key_part.strip()
-        val_str = val_part.strip()
+        key_part, val_str = kv
+        key = _unquote_yaml_key(key_part)
         full_key = f"{prefix_stack[-1][1]}_{key}" if prefix_stack else key
         mapping_idx = next(
             (
@@ -489,20 +552,46 @@ def _dump_yaml_scalar(val: Any) -> str:
     return json.dumps(s)
 
 
+def _dump_yaml_key(key: str) -> str:
+    """Format a YAML mapping key, quoting reserved words or special characters."""
+    if (
+        key
+        and key.lower() not in YAML_RESERVED_WORDS
+        and all(c.isalnum() or c in "_-" for c in key)
+        and (key[0].isalpha() or key[0] == "_")
+    ):
+        return key
+    return json.dumps(key)
+
+
+def _dump_yaml_flow(val: Any) -> str:
+    """Recursively serialize values (including nested lists/dicts) to YAML flow syntax."""
+    if isinstance(val, dict):
+        entries = ", ".join(
+            f"{_dump_yaml_key(str(k))}: {_dump_yaml_flow(v)}" for k, v in val.items()
+        )
+        return "{" + entries + "}"
+    if isinstance(val, list):
+        items = ", ".join(_dump_yaml_flow(x) for x in val)
+        return "[" + items + "]"
+    return _dump_yaml_scalar(val)
+
+
 def _dump_yaml_kv(key: str, val: Any, indent: int = 0) -> str:
     """Serialize a single key-value pair to clean YAML."""
     pad = " " * indent
+    fmt_key = _dump_yaml_key(key)
     if isinstance(val, dict):
         if not val:
-            return f"{pad}{key}: {{}}"
+            return f"{pad}{fmt_key}: {{}}"
         sub_lines = [
             _dump_yaml_kv(str(k), v, indent=indent + 2) for k, v in val.items()
         ]
-        return f"{pad}{key}:\n" + "\n".join(sub_lines)
+        return f"{pad}{fmt_key}:\n" + "\n".join(sub_lines)
     if isinstance(val, list):
-        items = ", ".join(_dump_yaml_scalar(x) for x in val)
-        return f"{pad}{key}: [{items}]"
-    return f"{pad}{key}: {_dump_yaml_scalar(val)}"
+        items = ", ".join(_dump_yaml_flow(x) for x in val)
+        return f"{pad}{fmt_key}: [{items}]"
+    return f"{pad}{fmt_key}: {_dump_yaml_scalar(val)}"
 
 
 def _sanitize_json_value(value: Any) -> Any:
@@ -730,11 +819,12 @@ def _read_gui_file(filename: str) -> bytes:
     return files("wavedl.gui").joinpath(filename).read_bytes()
 
 
-def _read_index_html() -> bytes:
-    """Read ``index.html`` and inject the session token."""
+def _read_index_html(*, embed_token: bool = True) -> bytes:
+    """Read ``index.html`` and inject the session token (empty in remote mode)."""
     raw_bytes = _read_gui_file("index.html")
+    token_value = SESSION_TOKEN if embed_token else ""
     token_meta = (
-        f'<meta name="wavedl-token" content="{SESSION_TOKEN}" />\n</head>'.encode()
+        f'<meta name="wavedl-token" content="{token_value}" />\n</head>'.encode()
     )
     return raw_bytes.replace(b"</head>", token_meta, 1)
 
@@ -747,7 +837,9 @@ class TrainingManager:
         self._start_lock = threading.RLock()
         self._stop_lock = threading.Lock()
         self.process: subprocess.Popen[bytes] | None = None
+        self._pgid: int | None = None
         self._stream_thread: threading.Thread | None = None
+        self._orphan_grace_timeout: float = 2.0
         self._job_id: int = 0
         self._logs: deque[str] = deque(maxlen=MAX_LOG_LINES)
         self._log_base_offset: int = 0
@@ -820,6 +912,7 @@ class TrainingManager:
             # preserve the previous completed/idle state so the user can retry.
             proc = subprocess.Popen(cmd, **popen_kwargs)
             self.process = proc
+            self._pgid = proc.pid if os.name == "posix" else None
             self._job_id += 1
             self._logs.clear()
             self._log_base_offset = 0
@@ -838,13 +931,113 @@ class TrainingManager:
         thread.start()
         return self.status(0)
 
+    @staticmethod
+    def _windows_taskkill(pid: int, *, force: bool) -> None:
+        args = ["taskkill", "/T", "/PID", str(pid)]
+        if force:
+            args.insert(1, "/F")
+        with contextlib.suppress(OSError, subprocess.SubprocessError):
+            subprocess.run(
+                args,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=5,
+                check=False,
+            )
+
+    @staticmethod
+    def _posix_group_alive(pgid: int) -> bool:
+        try:
+            os.killpg(pgid, 0)
+            return True
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            return True
+
+    def _signal_process_tree(
+        self, proc: subprocess.Popen[bytes], pgid: int | None, stage: str
+    ) -> None:
+        if os.name == "posix":
+            sig = {
+                "int": signal.SIGINT,
+                "term": signal.SIGTERM,
+                "kill": signal.SIGKILL,
+            }[stage]
+            target_pgid = pgid if pgid is not None else proc.pid
+            try:
+                os.killpg(target_pgid, sig)
+                return
+            except ProcessLookupError:
+                return
+            except OSError:
+                with contextlib.suppress(OSError):
+                    if stage == "kill":
+                        proc.kill()
+                    else:
+                        proc.terminate()
+            return
+
+        if stage == "int":
+            ctrl_break = getattr(signal, "CTRL_BREAK_EVENT", None)
+            if ctrl_break is not None:
+                try:
+                    proc.send_signal(ctrl_break)
+                    return
+                except (OSError, ValueError):
+                    pass
+            self._windows_taskkill(proc.pid, force=False)
+            return
+        if stage == "term":
+            self._windows_taskkill(proc.pid, force=False)
+            return
+        self._windows_taskkill(proc.pid, force=True)
+        with contextlib.suppress(OSError):
+            proc.kill()
+
     def _stream_output(self, proc: subprocess.Popen[bytes]) -> None:
         decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
         pending = ""
+        pgid = proc.pid if os.name == "posix" else None
+        sel: selectors.BaseSelector | None = None
+        pipe_fd: int | None = None
         try:
             if proc.stdout is not None:
+                if os.name == "posix":
+                    try:
+                        pipe_fd = proc.stdout.fileno()
+                        sel = selectors.DefaultSelector()
+                        sel.register(pipe_fd, selectors.EVENT_READ)
+                    except (AttributeError, OSError, ValueError):
+                        if sel is not None:
+                            with contextlib.suppress(OSError):
+                                sel.close()
+                        sel = None
+                        pipe_fd = None
+
+                leader_exited_at: float | None = None
                 while True:
-                    chunk = proc.stdout.read(4096)
+                    if sel is not None and pipe_fd is not None:
+                        if proc.poll() is not None:
+                            now = time.monotonic()
+                            if leader_exited_at is None:
+                                leader_exited_at = now
+                            elif now - leader_exited_at >= self._orphan_grace_timeout:
+                                if pgid is not None and self._posix_group_alive(pgid):
+                                    self._signal_process_tree(proc, pgid, "term")
+                                    time.sleep(0.3)
+                                    if self._posix_group_alive(pgid):
+                                        self._signal_process_tree(proc, pgid, "kill")
+                                break
+                        events = sel.select(timeout=0.5)
+                        if not events:
+                            continue
+                        try:
+                            chunk = os.read(pipe_fd, 4096)
+                        except OSError:
+                            break
+                    else:
+                        chunk = proc.stdout.read(4096)
                     if not chunk:
                         break
                     pending += decoder.decode(chunk, final=False)
@@ -874,8 +1067,12 @@ class TrainingManager:
                             self._active_progress = ""
                             self._append_log_unlocked(clean_tail)
         finally:
+            if sel is not None:
+                with contextlib.suppress(OSError):
+                    sel.close()
             if proc.stdout is not None:
-                proc.stdout.close()
+                with contextlib.suppress(OSError):
+                    proc.stdout.close()
             rc = proc.wait()
             with self._lock:
                 self._active_progress = ""
@@ -893,58 +1090,47 @@ class TrainingManager:
         with self._stop_lock:
             with self._lock:
                 proc = self.process
+                pgid = self._pgid
                 stream_thread = self._stream_thread
-                running = proc is not None and proc.poll() is None
-                if running:
+                active = self._active()
+                if active:
                     self._append_log_unlocked(
                         "\n[Sending interrupt signal to running job (up to 30s for graceful checkpoint save)...]"
                     )
 
-            if not running or proc is None:
+            if not active or proc is None:
                 return self.status(0)
 
-            try:
-                if os.name == "posix":
-                    os.killpg(os.getpgid(proc.pid), signal.SIGINT)
-                else:
-                    proc.send_signal(signal.CTRL_BREAK_EVENT)
-            except Exception:
-                proc.terminate()
+            def _still_alive() -> bool:
+                if proc.poll() is None:
+                    return True
+                if os.name == "posix" and pgid is not None:
+                    return self._posix_group_alive(pgid)
+                return stream_thread is not None and stream_thread.is_alive()
 
-            deadline = time.monotonic() + max(0.1, sigint_timeout)
-            while time.monotonic() < deadline:
-                if proc.poll() is not None:
-                    break
-                time.sleep(0.1)
-            else:
-                try:
-                    if os.name == "posix":
-                        os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
-                    else:
-                        proc.terminate()
-                except Exception:
-                    pass
-                term_deadline = time.monotonic() + max(0.1, sigterm_timeout)
-                while time.monotonic() < term_deadline:
-                    if proc.poll() is not None:
+            if proc.poll() is None:
+                self._signal_process_tree(proc, pgid, "int")
+                deadline = time.monotonic() + max(0.1, sigint_timeout)
+                while time.monotonic() < deadline:
+                    if not _still_alive():
                         break
                     time.sleep(0.1)
-                else:
-                    try:
-                        if os.name == "posix":
-                            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
-                        else:
-                            with contextlib.suppress(Exception):
-                                subprocess.run(
-                                    ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
-                                    stdout=subprocess.DEVNULL,
-                                    stderr=subprocess.DEVNULL,
-                                    timeout=5,
-                                    check=False,
-                                )
-                            proc.kill()
-                    except Exception:
-                        pass
+
+            if _still_alive():
+                self._signal_process_tree(proc, pgid, "term")
+                term_deadline = time.monotonic() + max(0.1, sigterm_timeout)
+                while time.monotonic() < term_deadline:
+                    if not _still_alive():
+                        break
+                    time.sleep(0.1)
+
+            if _still_alive():
+                self._signal_process_tree(proc, pgid, "kill")
+                kill_deadline = time.monotonic() + 2.0
+                while time.monotonic() < kill_deadline:
+                    if not _still_alive():
+                        break
+                    time.sleep(0.05)
 
             if stream_thread is not None:
                 stream_thread.join(timeout=2.0)
@@ -1034,9 +1220,112 @@ def _validate_cli_token(value: str, name: str) -> str:
     return token
 
 
+_WORKSPACE_PATH_KEYS: frozenset[str] = frozenset(
+    {
+        "data_path",
+        "val_data_path",
+        "output_dir",
+        "cache_dir",
+        "resume",
+        "constraint_file",
+    }
+)
+
+
+def _validate_workspace_import_entry(entry: str) -> None:
+    """Confine file-path entries in ``import_modules`` when ``RESTRICT_WORKSPACE`` is enabled."""
+    if not RESTRICT_WORKSPACE:
+        return
+    token = entry.strip()
+    if not token:
+        return
+    if (
+        token.lower().endswith(".py")
+        or "/" in token
+        or "\\" in token
+        or token.startswith((".", "~"))
+    ):
+        _resolve_user_path(token)
+
+
+def _validate_workspace_config(config: dict[str, Any]) -> None:
+    """Validate all path-bearing YAML config fields against ``WORKSPACE_ROOT``."""
+    if not RESTRICT_WORKSPACE:
+        return
+    flat = _flatten_config(config)
+    for key in _WORKSPACE_PATH_KEYS:
+        val = flat.get(key)
+        if isinstance(val, str) and val.strip():
+            _resolve_user_path(val)
+        elif isinstance(val, list):
+            for item in val:
+                if isinstance(item, str) and item.strip():
+                    _resolve_user_path(item)
+    imports = flat.get("import_modules")
+    if isinstance(imports, str) and imports.strip():
+        for entry in imports.split(","):
+            _validate_workspace_import_entry(entry)
+    elif isinstance(imports, list):
+        for entry in imports:
+            if isinstance(entry, str) and entry.strip():
+                _validate_workspace_import_entry(entry)
+
+
 _MODEL_DISCOVERY_LOCK = threading.Lock()
 _CACHED_REGISTERED_MODELS: list[dict[str, Any]] | None = None
 _MODEL_DISCOVERY_ATTEMPTED = False
+
+_BUILTIN_MODULE_DIMS: dict[str, list[str]] = {
+    "wavedl.models.s4d": ["1D"],
+    "wavedl.models.tcn": ["1D"],
+    "wavedl.models.wavenet": ["1D"],
+    "wavedl.models.resnet3d": ["3D"],
+    "wavedl.models.vit": ["1D", "2D"],
+    "wavedl.models.cnn": ["1D", "2D", "3D"],
+    "wavedl.models.convnext": ["1D", "2D", "3D"],
+    "wavedl.models.convnext_v2": ["1D", "2D", "3D"],
+    "wavedl.models.densenet": ["1D", "2D", "3D"],
+    "wavedl.models.resnet": ["1D", "2D", "3D"],
+    "wavedl.models.unireplknet": ["1D", "2D", "3D"],
+    "wavedl.models.unet": ["1D", "2D", "3D"],
+    "wavedl.models.caformer": ["2D"],
+    "wavedl.models.efficientnet": ["2D"],
+    "wavedl.models.efficientnetv2": ["2D"],
+    "wavedl.models.efficientvit": ["2D"],
+    "wavedl.models.fastvit": ["2D"],
+    "wavedl.models.maxvit": ["2D"],
+    "wavedl.models.mobilenetv3": ["2D"],
+    "wavedl.models.regnet": ["2D"],
+    "wavedl.models.swin": ["2D"],
+    "wavedl.models.inversionnet": ["2D"],
+}
+
+
+def _infer_model_dims(name: str, cls: type[Any]) -> list[str]:
+    """Infer supported spatial dimensions without mislabeling 1D/3D/custom models as 2D."""
+    supports_spatial = bool(getattr(cls, "supports_spatial_output", False))
+    requires_spatial = bool(getattr(cls, "requires_spatial_output", False))
+    supported_dims = getattr(cls, "supported_dims", None)
+    dims: list[str] = []
+    if supported_dims:
+        dims = [f"{int(d)}D" for d in supported_dims]
+    elif supports_spatial or requires_spatial or name.endswith("_pretrained"):
+        dims = ["2D"]
+    elif name.endswith("_1d"):
+        dims = ["1D"]
+    elif name.endswith("_3d"):
+        dims = ["3D"]
+    elif cls.__module__ == "wavedl.models.mamba":
+        dims = ["1D"] if "1d" in name else ["2D"]
+    elif cls.__module__ in _BUILTIN_MODULE_DIMS:
+        dims = list(_BUILTIN_MODULE_DIMS[cls.__module__])
+
+    if supports_spatial or requires_spatial:
+        if "2D" not in dims:
+            dims.append("2D")
+        if "field" not in dims:
+            dims.append("field")
+    return dims
 
 
 def _discover_registered_models() -> list[dict[str, Any]] | None:
@@ -1055,18 +1344,10 @@ def _discover_registered_models() -> list[dict[str, Any]] | None:
                 cls = get_model(name)
                 supports_spatial = bool(getattr(cls, "supports_spatial_output", False))
                 requires_spatial = bool(getattr(cls, "requires_spatial_output", False))
-                supported_dims = getattr(cls, "supported_dims", None)
-                dims: list[str] = []
-                if supported_dims:
-                    dims = [f"{int(d)}D" for d in supported_dims]
-                if supports_spatial or requires_spatial:
-                    if "2D" not in dims:
-                        dims.append("2D")
-                    dims.append("field")
                 discovered.append(
                     {
                         "name": name,
-                        "dims": dims or ["2D"],
+                        "dims": _infer_model_dims(name, cls),
                         "supports_spatial_output": supports_spatial,
                         "requires_spatial_output": requires_spatial,
                     }
@@ -1079,11 +1360,13 @@ def _discover_registered_models() -> list[dict[str, Any]] | None:
         return _CACHED_REGISTERED_MODELS
 
 
-_VALID_PLOT_FORMATS = frozenset({"png", "pdf", "svg", "eps"})
+_VALID_PLOT_FORMATS = frozenset({"png", "pdf", "svg", "eps", "tiff"})
 
 
 class WaveDLGUIHandler(BaseHTTPRequestHandler):
     """HTTP request handler for the WaveDL GUI."""
+
+    timeout = 30
 
     def log_message(self, format: str, *args: Any) -> None:
         return
@@ -1110,27 +1393,44 @@ class WaveDLGUIHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
-    def _allowed_hosts(self) -> tuple[bool, set[str]]:
-        bound = str(self.server.server_address[0]).strip("[]").lower()
-        wildcard = bound in ("0.0.0.0", "::", "")
+    def _server_host_port(self) -> tuple[str, int]:
+        addr = self.server.server_address
+        if isinstance(addr, tuple) and len(addr) >= 2:
+            return str(addr[0]), int(addr[1])
+        return "", 0
+
+    def _allowed_hosts(self) -> set[str]:
+        raw_host, _ = self._server_host_port()
+        bound = raw_host.strip("[]").lower()
         allowed = {"127.0.0.1", "localhost", "::1"}
-        if not wildcard:
+        if bound not in ("0.0.0.0", "::", ""):
             allowed.add(bound)
-        return wildcard, allowed
+        extra = getattr(self.server, "extra_allowed_hosts", ALLOWED_HOSTS)
+        if extra:
+            allowed.update(str(h).strip("[]").lower() for h in extra if h)
+        return allowed
 
     def _validate_request(
         self, *, require_json: bool, require_token: bool = False
     ) -> bool:
-        """Protect local HTTP server against DNS rebinding, CSRF, and unauthenticated API access."""
-        wildcard, allowed_hosts = self._allowed_hosts()
+        """Protect HTTP server against DNS rebinding, CSRF, and unauthenticated API access."""
+        allowed_hosts = self._allowed_hosts()
         loopback_hosts = {"127.0.0.1", "localhost", "::1"}
-        server_port = int(self.server.server_address[1])
+        _, server_port = self._server_host_port()
         host_header = self.headers.get("Host")
         parsed_host: str | None = None
         host_port: int | None = None
         if host_header:
             try:
                 host_parts = urllib.parse.urlsplit(f"//{host_header}")
+                if (
+                    host_parts.username is not None
+                    or host_parts.password is not None
+                    or host_parts.path
+                    or host_parts.query
+                    or host_parts.fragment
+                ):
+                    raise ValueError("Host header must contain only host[:port].")
                 parsed_host = host_parts.hostname
                 host_port = host_parts.port
             except ValueError:
@@ -1139,7 +1439,6 @@ class WaveDLGUIHandler(BaseHTTPRequestHandler):
                     status=HTTPStatus.BAD_REQUEST,
                 )
                 return False
-        if host_header and not wildcard:
             if parsed_host is None or parsed_host.lower() not in allowed_hosts:
                 self._send_json(
                     {"error": "Forbidden Host header."},
@@ -1167,7 +1466,7 @@ class WaveDLGUIHandler(BaseHTTPRequestHandler):
                     )
                     return False
                 origin_lc = origin_host.lower()
-                if not wildcard and origin_lc not in allowed_hosts:
+                if origin_lc not in allowed_hosts:
                     self._send_json(
                         {"error": "Cross-origin POST request blocked."},
                         status=HTTPStatus.FORBIDDEN,
@@ -1253,7 +1552,8 @@ class WaveDLGUIHandler(BaseHTTPRequestHandler):
                 content = _read_gui_file(filename)
             else:
                 content_type = "text/html; charset=utf-8"
-                content = _read_index_html()
+                is_remote = bool(getattr(self.server, "allow_remote", ALLOW_REMOTE))
+                content = _read_index_html(embed_token=not is_remote)
             self.send_response(HTTPStatus.OK)
             self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(content)))
@@ -1459,9 +1759,9 @@ class WaveDLGUIHandler(BaseHTTPRequestHandler):
             return
 
         if route == "/api/config/parse":
-            raw_yaml = str(payload.get("raw_yaml") or "")
+            parse_raw_yaml = str(payload.get("raw_yaml") or "")
             try:
-                loaded = parse_yaml_text(raw_yaml)
+                loaded = parse_yaml_text(parse_raw_yaml)
                 self._send_json({"config": _flatten_config(loaded)})
             except Exception as exc:
                 self._send_json(
@@ -1473,26 +1773,27 @@ class WaveDLGUIHandler(BaseHTTPRequestHandler):
         if route == "/api/config":
             raw_path = str(payload.get("path") or "config.yaml").strip()
             cfg = payload.get("config")
-            raw_yaml = payload.get("raw_yaml")
+            cfg_raw_yaml = payload.get("raw_yaml")
 
             try:
                 target = _validate_yaml_config_path(raw_path)
-                if isinstance(raw_yaml, str) and raw_yaml.strip():
-                    parse_yaml_text(raw_yaml)
-                    yaml_text = raw_yaml
+                if isinstance(cfg_raw_yaml, str) and cfg_raw_yaml.strip():
+                    parse_yaml_text(cfg_raw_yaml)
+                    saved_yaml = cfg_raw_yaml
                 elif isinstance(cfg, dict):
-                    yaml_text = format_config_yaml(cfg)
+                    saved_yaml = format_config_yaml(cfg)
+                    parse_yaml_text(saved_yaml)
                 else:
                     raise ValueError("Either 'config' or 'raw_yaml' must be provided.")
 
                 target.parent.mkdir(parents=True, exist_ok=True)
-                target.write_text(yaml_text, encoding="utf-8")
+                target.write_text(saved_yaml, encoding="utf-8")
                 self._send_json(
                     {
                         "ok": True,
                         "path": raw_path,
                         "resolved_path": str(target),
-                        "yaml": yaml_text,
+                        "yaml": saved_yaml,
                     }
                 )
             except Exception as exc:
@@ -1505,7 +1806,7 @@ class WaveDLGUIHandler(BaseHTTPRequestHandler):
         if route == "/api/train/start":
             raw_path = str(payload.get("path") or "config.yaml").strip()
             cfg = payload.get("config")
-            raw_yaml = payload.get("raw_yaml")
+            train_raw_yaml = payload.get("raw_yaml")
             num_gpus = payload.get("num_gpus")
 
             try:
@@ -1519,20 +1820,31 @@ class WaveDLGUIHandler(BaseHTTPRequestHandler):
                     if gpu_val > 0:
                         parsed_gpus = gpu_val
 
-                if "raw_yaml" in payload and raw_yaml is not None:
-                    if not isinstance(raw_yaml, str) or not raw_yaml.strip():
+                train_yaml_text: str | None
+                if "raw_yaml" in payload and train_raw_yaml is not None:
+                    if (
+                        not isinstance(train_raw_yaml, str)
+                        or not train_raw_yaml.strip()
+                    ):
                         raise ValueError("raw_yaml must be a non-empty YAML document.")
-                    parse_yaml_text(raw_yaml)
-                    yaml_text = raw_yaml
+                    parsed_cfg = parse_yaml_text(train_raw_yaml)
+                    _validate_workspace_config(parsed_cfg)
+                    train_yaml_text = train_raw_yaml
                 elif isinstance(cfg, dict):
-                    yaml_text = format_config_yaml(cfg)
+                    train_yaml_text = format_config_yaml(cfg)
+                    parsed_cfg = parse_yaml_text(train_yaml_text)
+                    _validate_workspace_config(parsed_cfg)
                 else:
-                    yaml_text = None
+                    if RESTRICT_WORKSPACE and target.is_file():
+                        _validate_workspace_config(
+                            parse_yaml_text(target.read_text(encoding="utf-8"))
+                        )
+                    train_yaml_text = None
 
                 status = TRAINER.start(
                     config_path=target,
                     num_gpus=parsed_gpus,
-                    yaml_text=yaml_text,
+                    yaml_text=train_yaml_text,
                 )
                 self._send_json(status)
             except Exception as exc:
@@ -1570,11 +1882,13 @@ class WaveDLGUIHandler(BaseHTTPRequestHandler):
                 ]
                 import_modules = payload.get("import_modules")
                 if isinstance(import_modules, list):
-                    clean_mods = [
-                        _validate_cli_token(str(m), "import_modules")
-                        for m in import_modules
-                        if str(m).strip()
-                    ]
+                    clean_mods = []
+                    for m in import_modules:
+                        if not str(m).strip():
+                            continue
+                        token = _validate_cli_token(str(m), "import_modules")
+                        _validate_workspace_import_entry(token)
+                        clean_mods.append(token)
                     if clean_mods:
                         cmd += ["--import", *clean_mods]
                 if payload.get("allow_pickle") is True:
@@ -1626,7 +1940,13 @@ class WaveDLGUIHandler(BaseHTTPRequestHandler):
             return
 
         if route == "/api/train/stop":
-            self._send_json(TRAINER.stop())
+            try:
+                self._send_json(TRAINER.stop())
+            except Exception as exc:
+                self._send_json(
+                    {"error": f"Failed to stop job: {exc}"},
+                    status=HTTPStatus.INTERNAL_SERVER_ERROR,
+                )
             return
 
         self._send_json({"error": "Not found"}, status=HTTPStatus.NOT_FOUND)
@@ -1648,7 +1968,7 @@ def _socket_family_for_host(host: str) -> socket.AddressFamily:
 def _find_free_port(host: str, preferred_port: int) -> int:
     clean_host = host.strip("[]")
     family = _socket_family_for_host(clean_host)
-    for port in range(preferred_port, preferred_port + 50):
+    for port in range(preferred_port, min(preferred_port + 50, 65536)):
         with socket.socket(family, socket.SOCK_STREAM) as sock:
             try:
                 sock.bind((clean_host, port))
@@ -1660,8 +1980,51 @@ def _find_free_port(host: str, preferred_port: int) -> int:
         return int(sock.getsockname()[1])
 
 
+def _parse_allowed_hosts(raw: str) -> set[str]:
+    """Parse comma-separated hostnames/IPs (including IPv6) for ``--allowed-hosts``."""
+    hosts: set[str] = set()
+    for entry in raw.split(","):
+        cleaned = entry.strip()
+        if not cleaned:
+            continue
+        unbracketed = (
+            cleaned[1:-1]
+            if cleaned.startswith("[") and cleaned.endswith("]")
+            else cleaned
+        )
+        try:
+            ip_obj = ipaddress.ip_address(unbracketed)
+        except ValueError:
+            ip_obj = None
+        if ip_obj is not None:
+            hosts.add(str(ip_obj).lower())
+            hosts.add(unbracketed.lower())
+            continue
+        try:
+            parts = urllib.parse.urlsplit(f"//{cleaned}")
+            hostname = parts.hostname
+            port = parts.port
+        except ValueError:
+            hostname = None
+            port = None
+        if (
+            not hostname
+            or port is not None
+            or ":" in cleaned
+            or parts.username is not None
+            or parts.password is not None
+            or parts.path
+            or parts.query
+            or parts.fragment
+        ):
+            raise ValueError(f"Invalid hostname or IP in --allowed-hosts: {cleaned!r}")
+        hosts.add(hostname.lower())
+    return hosts
+
+
 def main() -> int:
     global WORKSPACE_ROOT, DEFAULT_CONFIG_PATH, RESTRICT_WORKSPACE
+    global ALLOW_REMOTE, ALLOWED_HOSTS
 
     parser = argparse.ArgumentParser(
         description="WaveDL Lightweight Web GUI (Config Builder, Training, Test & Export)"
@@ -1685,37 +2048,74 @@ def main() -> int:
     parser.add_argument(
         "--restrict-workspace",
         action="store_true",
-        help="Restrict file browsing and YAML reads/writes to the launch workspace directory",
+        help="Restrict file browsing, YAML reads/writes, and job paths to the launch workspace directory",
     )
     parser.add_argument(
         "--allow-remote",
         action="store_true",
         help=(
             "Explicitly acknowledge binding to a non-loopback --host interface "
-            "(exposes YAML editing and job launching without network authentication; "
-            "prefer SSH port forwarding with default --host 127.0.0.1)"
+            "(prints a session token on startup instead of embedding it in HTML; "
+            "note that API access allows arbitrary code execution via import_modules, "
+            "constraint_file, or allow_pickle; prefer SSH port forwarding with default --host 127.0.0.1)"
+        ),
+    )
+    parser.add_argument(
+        "--allowed-hosts",
+        default="",
+        help=(
+            "Comma-separated hostnames or IPs allowed in Host/Origin headers "
+            "(required when binding wildcard hosts 0.0.0.0 or :: with --allow-remote)"
         ),
     )
     args = parser.parse_args()
 
-    WORKSPACE_ROOT = Path.cwd()
+    if not 1 <= args.port <= 65535:
+        parser.error(f"--port must be between 1 and 65535, got {args.port}.")
+
+    WORKSPACE_ROOT = Path.cwd().resolve()
     DEFAULT_CONFIG_PATH = WORKSPACE_ROOT / "config.yaml"
     RESTRICT_WORKSPACE = bool(args.restrict_workspace)
+    ALLOW_REMOTE = bool(args.allow_remote)
     bind_host = args.host.strip("[]")
     is_loopback = bind_host.lower() in ("127.0.0.1", "localhost", "::1")
+    is_wildcard = bind_host in ("0.0.0.0", "::", "")
     if not is_loopback and not args.allow_remote:
         parser.error(
             f"Refusing to bind non-loopback host {args.host!r} without --allow-remote. "
-            "WaveDL Studio's session token protects against cross-site requests only; "
-            "any client that can reach a non-loopback listener can read/write YAML "
-            "configs and launch jobs. Prefer SSH port forwarding with default "
-            "--host 127.0.0.1, or pass --allow-remote to acknowledge."
+            "Anyone who obtains API access on a non-loopback listener can read/write YAML "
+            "configs and execute arbitrary code (via import_modules, constraint_file, or "
+            "allow_pickle). Prefer SSH port forwarding with default --host 127.0.0.1, or "
+            "pass --allow-remote to acknowledge."
         )
+    try:
+        extra_allowed = _parse_allowed_hosts(args.allowed_hosts)
+    except ValueError as exc:
+        parser.error(str(exc))
+    if is_wildcard and not extra_allowed:
+        parser.error(
+            f"Binding wildcard host {args.host!r} requires explicit --allowed-hosts "
+            "(comma-separated hostnames or IPs, e.g., --allowed-hosts 192.168.1.50,myhost.local) "
+            "to prevent DNS rebinding attacks."
+        )
+
+    configured_hosts: set[str] = {"127.0.0.1", "localhost", "::1"}
+    configured_hosts.update(extra_allowed)
+    if not is_wildcard and bind_host:
+        configured_hosts.add(bind_host.lower())
+        with contextlib.suppress(OSError):
+            fqdn = socket.getfqdn(bind_host).strip("[]").lower()
+            if fqdn:
+                configured_hosts.add(fqdn)
+    ALLOWED_HOSTS = configured_hosts
+
     family = _socket_family_for_host(bind_host)
     port = _find_free_port(bind_host, args.port)
 
     class _BoundThreadingHTTPServer(ThreadingHTTPServer):
         address_family = family
+        allow_remote = ALLOW_REMOTE
+        extra_allowed_hosts = frozenset(configured_hosts)
 
     server = _BoundThreadingHTTPServer((bind_host, port), WaveDLGUIHandler)
     if bind_host == "0.0.0.0":
@@ -1732,11 +2132,15 @@ def main() -> int:
     print(f"  Workspace root:        {WORKSPACE_ROOT}")
     if RESTRICT_WORKSPACE:
         print("  Workspace confinement: ENABLED (--restrict-workspace)")
-    if bind_host.lower() not in ("127.0.0.1", "localhost", "::1"):
+    if ALLOW_REMOTE:
+        print(f"  Session token:         {SESSION_TOKEN}")
+        print("  Allowed hosts:         " + ", ".join(sorted(configured_hosts)))
         print(
-            "  WARNING: Bound to a non-loopback interface. Anyone who can reach\n"
-            "           this port can read/write YAML configs and launch jobs.\n"
-            "           Prefer SSH port forwarding with default --host 127.0.0.1."
+            "  WARNING: Remote mode enabled. The session token is NOT embedded in\n"
+            "           HTML — paste the token above when prompted in the browser.\n"
+            "           API access permits arbitrary code execution via import_modules,\n"
+            "           constraint_file, or allow_pickle. Prefer SSH port forwarding\n"
+            "           with default --host 127.0.0.1."
         )
     print("  Press Ctrl+C to stop the server.")
     print("=" * 60)
@@ -1744,11 +2148,32 @@ def main() -> int:
     if not args.no_browser:
         threading.Timer(0.25, lambda: webbrowser.open(url)).start()
 
+    shutdown_started = threading.Event()
+    is_main_thread = threading.current_thread() is threading.main_thread()
+    prev_sigterm = None
+    prev_sighup = None
+
+    def _handle_shutdown_signal(_signum: int, _frame: Any) -> None:
+        if shutdown_started.is_set():
+            return
+        shutdown_started.set()
+        threading.Thread(target=server.shutdown, daemon=True).start()
+
+    if is_main_thread:
+        prev_sigterm = signal.signal(signal.SIGTERM, _handle_shutdown_signal)
+        if hasattr(signal, "SIGHUP"):
+            prev_sighup = signal.signal(signal.SIGHUP, _handle_shutdown_signal)
+
     try:
         server.serve_forever()
     except KeyboardInterrupt:
         print("\nShutting down WaveDL GUI...")
     finally:
+        if is_main_thread:
+            if prev_sigterm is not None:
+                signal.signal(signal.SIGTERM, prev_sigterm)
+            if prev_sighup is not None and hasattr(signal, "SIGHUP"):
+                signal.signal(signal.SIGHUP, prev_sighup)
         if TRAINER.is_running():
             TRAINER.stop()
         server.server_close()

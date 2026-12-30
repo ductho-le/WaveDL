@@ -241,13 +241,12 @@ class _TinyVectorModel(torch.nn.Module):
 @pytest.fixture
 def tiny_training(monkeypatch, tmp_path):
     """Exercise the production loop with real optimizer/checkpoint machinery."""
-    import pickle
-
     from accelerate import Accelerator
     from sklearn.preprocessing import StandardScaler
     from torch.utils.data import DataLoader, TensorDataset
 
     from wavedl import train
+    from wavedl.utils.checkpoint_io import save_scaler
 
     x = torch.tensor([[1.0], [2.0], [3.0], [4.0], [5.0]])
     y = x * 2
@@ -255,8 +254,7 @@ def tiny_training(monkeypatch, tmp_path):
     model_instances = []
 
     def prepare_data(args, *_args, **_kwargs):
-        with open(tmp_path / "scaler.pkl", "wb") as file:
-            pickle.dump(scaler, file)
+        save_scaler(scaler, tmp_path)
         loader = DataLoader(TensorDataset(x, y), batch_size=args.batch_size)
         return loader, loader, scaler, (1,), 1
 
@@ -1106,9 +1104,8 @@ def test_startup_recovers_backup_checkpoint_after_crash_between_renames(
     assert ckpt.is_dir()
     assert not backup.exists()
     assert not staging.exists()
-    history_rows = list(
-        csv.DictReader((out_dir / "training_history.csv").open("r", encoding="utf-8"))
-    )
+    with (out_dir / "training_history.csv").open("r", encoding="utf-8") as hist_file:
+        history_rows = list(csv.DictReader(hist_file))
     assert int(history_rows[-1]["epoch"]) == saved_epoch + 1
 
 
@@ -1471,3 +1468,640 @@ def test_hpo_gpu_queue_enforces_exclusive_leasing_when_n_jobs_exceeds_gpus(
         )
     assert results == [0.42] * 6
     assert max_concurrent_seen <= 2
+
+
+@pytest.mark.parametrize("scheduler_name", ["step", "onecycle"])
+def test_auto_resume_prefers_exact_boundary_over_interrupted_tie(
+    tiny_training, tmp_path, monkeypatch, caplog, scheduler_name
+):
+    """H8: Equal-epoch interrupted_checkpoint must not override an exact boundary checkpoint."""
+    from wavedl import train
+
+    run, _, _ = tiny_training
+    original = train._flag_nonfinite_loss
+    batches = 0
+
+    def interrupt_during_second_epoch(loss, nonfinite):
+        nonlocal batches
+        batches += 1
+        if batches == 5:
+            raise KeyboardInterrupt
+        return original(loss, nonfinite)
+
+    monkeypatch.setattr(train, "_flag_nonfinite_loss", interrupt_during_second_epoch)
+    with pytest.raises(KeyboardInterrupt):
+        run("--scheduler", scheduler_name)
+
+    assert (tmp_path / "epoch_1_checkpoint").is_dir()
+    assert (tmp_path / "interrupted_checkpoint").is_dir()
+
+    monkeypatch.setattr(train, "_flag_nonfinite_loss", original)
+    with caplog.at_level(logging.INFO):
+        run("--scheduler", scheduler_name)
+
+    assert (tmp_path / "training_complete.flag").is_file()
+    assert "Ignoring emergency checkpoint" in caplog.text
+
+
+@pytest.mark.gpu
+def test_fp16_partial_window_overflow_preserves_finite_weights(monkeypatch, tmp_path):
+    """H14: FP16 partial-window rescaling overflow must not write NaN into weights."""
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA required for FP16 GradScaler regression")
+
+    from accelerate import Accelerator, GradScalerKwargs
+    from accelerate.state import AcceleratorState, PartialState
+    from sklearn.preprocessing import StandardScaler
+    from torch.utils.data import DataLoader, TensorDataset
+
+    from wavedl import train
+
+    monkeypatch.delenv("ACCELERATE_USE_CPU", raising=False)
+    PartialState._reset_state()
+    AcceleratorState._reset_state()
+
+    x = torch.ones(2, 1)
+    y = torch.ones(2, 1)
+    scaler = StandardScaler().fit(np.array([[0.0], [2.0]]))
+    model = _TinyVectorModel()
+    torch.nn.init.constant_(model.linear.weight, 1.0)
+
+    # On the first backward pass only, inject a large finite gradient that
+    # overflows FP32 upon partial-window rescaling (factor = 4*64 / 2 = 128).
+    injected = {"done": False}
+
+    def _inject_huge_finite_grad(grad):
+        if not injected["done"]:
+            injected["done"] = True
+            return torch.full_like(grad, 1e37)
+        return grad
+
+    model.linear.weight.register_hook(_inject_huge_finite_grad)
+
+    loader = DataLoader(TensorDataset(x, y), batch_size=2)
+    monkeypatch.setattr(
+        train, "prepare_data", lambda *a, **k: (loader, loader, scaler, (1,), 1)
+    )
+    monkeypatch.setattr(
+        train, "_build_model_for_targets", lambda *a, **k: (model, (1,))
+    )
+    monkeypatch.setattr(
+        train,
+        "create_training_curves",
+        lambda *a, **k: __import__("matplotlib").pyplot.figure(),
+    )
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "train",
+            "--output_dir",
+            str(tmp_path),
+            "--workers",
+            "0",
+            "--precision",
+            "fp16",
+            "--epochs",
+            "2",
+            "--batch_size",
+            "64",
+            "--grad_accum_steps",
+            "4",
+            "--grad_clip",
+            "1.0",
+            "--save_every",
+            "0",
+        ],
+    )
+    args, _ = train.parse_args()
+    accelerator = Accelerator(
+        mixed_precision="fp16",
+        gradient_accumulation_steps=4,
+        kwargs_handlers=[GradScalerKwargs(init_scale=1.0)],
+    )
+    assert accelerator.scaler is not None
+    try:
+        train._run_training(args, accelerator)
+        assert injected["done"] is True
+        assert all(torch.isfinite(p).all().item() for p in model.parameters())
+    finally:
+        accelerator.free_memory()
+        PartialState._reset_state()
+        AcceleratorState._reset_state()
+
+
+def test_checkpoint_io_pickle_gating_and_scaler_validation(tmp_path):
+    """H16 & M33: Legacy .pkl requires allow_pickle=True; scaler JSON rejects invalid moments."""
+    import json
+    import pickle
+
+    from sklearn.preprocessing import StandardScaler
+
+    from wavedl.utils.checkpoint_io import (
+        _encode_json_value,
+        load_scaler,
+        load_scaler_from_path,
+        load_training_meta,
+        save_scaler,
+    )
+    from wavedl.utils.targets import SpatialTargetScaler
+
+    # np.bool_ encoding
+    assert _encode_json_value(np.bool_(True)) is True
+    assert _encode_json_value(np.bool_(False)) is False
+
+    # Legacy pickle rejection by default, allowed with allow_pickle=True
+    with (tmp_path / "training_meta.pkl").open("wb") as f:
+        pickle.dump({"epoch": 3}, f)
+    with pytest.raises(ValueError, match="--allow_pickle"):
+        load_training_meta(tmp_path)
+    assert load_training_meta(tmp_path, allow_pickle=True)["epoch"] == 3
+
+    sc = StandardScaler().fit(np.array([[1.0, 2.0], [3.0, 5.0]]))
+    with (tmp_path / "scaler.pkl").open("wb") as f:
+        pickle.dump(sc, f)
+    with pytest.raises(ValueError, match="--allow_pickle"):
+        load_scaler(tmp_path)
+    loaded_sc, _ = load_scaler(tmp_path, allow_pickle=True)
+    np.testing.assert_allclose(loaded_sc.mean_, sc.mean_)
+
+    # Serialization rejects non-finite moments
+    bad_sc = StandardScaler().fit(np.array([[1.0], [2.0]]))
+    bad_sc.mean_[0] = float("nan")
+    with pytest.raises(ValueError, match="finite"):
+        save_scaler(bad_sc, tmp_path / "bad_ser")
+
+    # Deserialization rejects scale_ <= 0, non-finite dicts, and shape mismatch
+    bad_json = tmp_path / "bad_scale.json"
+    bad_json.write_text(
+        json.dumps(
+            {
+                "format": "wavedl_scaler_v1",
+                "type": "spatial",
+                "eps": 1e-12,
+                "mean_": [[[0.0]]],
+                "scale_": [[[0.0]]],
+                "var_": [[[0.0]]],
+                "target_shape_": [1, 4, 4],
+                "n_features_in_": 1,
+                "normalization_version_": SpatialTargetScaler.NORMALIZATION_VERSION,
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="strictly positive"):
+        load_scaler_from_path(bad_json)
+
+    bad_nonfinite = tmp_path / "bad_nan.json"
+    bad_nonfinite.write_text(
+        json.dumps(
+            {
+                "format": "wavedl_scaler_v1",
+                "type": "standard",
+                "with_mean": True,
+                "with_std": True,
+                "mean_": [{"__wavedl_nonfinite__": "nan"}],
+                "scale_": [1.0],
+                "var_": [1.0],
+                "n_features_in_": 1,
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="finite"):
+        load_scaler_from_path(bad_nonfinite)
+
+
+def test_onnx_validation_uses_per_channel_atol(tmp_path, monkeypatch):
+    """H17: Large-scale channel must not mask huge errors on small-scale channel."""
+    onnx = pytest.importorskip("onnx")
+    ort = pytest.importorskip("onnxruntime")
+    from wavedl.test import ModelWithDenormalization, _validate_onnx_export
+
+    class _Identity(torch.nn.Module):
+        def forward(self, x):
+            return x
+
+    wrapped = ModelWithDenormalization(
+        _Identity(),
+        scaler_mean=np.array([0.0, 0.0], dtype=np.float64),
+        scaler_scale=np.array([1e-3, 1e10], dtype=np.float64),
+    ).eval()
+    sample = torch.tensor([[1.0, 1.0]], dtype=torch.float32)
+
+    class _FakeSession:
+        def __init__(self, *_a, **_k):
+            pass
+
+        def run(self, *_a, **_k):
+            # Channel 0 has a 500,000x error (500.0 vs 0.001), channel 1 exact
+            return [np.array([[500.0, 1e10]], dtype=np.float32)]
+
+    monkeypatch.setattr(onnx, "load", lambda *_a, **_k: object())
+    monkeypatch.setattr(onnx.checker, "check_model", lambda *_a, **_k: None)
+    monkeypatch.setattr(ort, "InferenceSession", _FakeSession)
+
+    assert _validate_onnx_export(wrapped, sample, str(tmp_path / "dummy.onnx")) is False
+
+
+def test_periodic_checkpoint_recovery_and_empty_dir_skip(tmp_path):
+    """M5: Staged periodic checkpoints recover from .prev; empty dirs are ignored."""
+    from wavedl.train import _is_valid_checkpoint_dir, _recover_staged_checkpoint
+    from wavedl.utils.checkpoint_io import load_training_meta, save_training_meta
+
+    empty_dir = tmp_path / "epoch_1_checkpoint"
+    empty_dir.mkdir()
+    assert _is_valid_checkpoint_dir(empty_dir) is False
+
+    backup = tmp_path / ".epoch_1_checkpoint.prev"
+    backup.mkdir()
+    torch.save({"w": torch.tensor([1.0])}, backup / "pytorch_model.bin")
+    save_training_meta({"epoch": 1, "best_val_loss": 0.5}, backup)
+
+    assert _recover_staged_checkpoint(str(tmp_path), "epoch_1_checkpoint") is True
+    assert _is_valid_checkpoint_dir(empty_dir) is True
+    assert load_training_meta(empty_dir)["epoch"] == 1
+
+
+def test_cross_directory_resume_filters_history_by_epoch_and_empty_csv(
+    tiny_training, tmp_path
+):
+    """M8: History truncation must filter by epoch value and tolerate 0-byte CSV."""
+    import csv
+
+    run, _, _ = tiny_training
+    # Produce epoch_1_checkpoint (epoch=1)
+    run("--epochs", "1")
+    (tmp_path / "training_complete.flag").unlink(missing_ok=True)
+
+    # Write a shifted history containing epochs 1 and 2 (simulating cross-dir resume)
+    csv_path = tmp_path / "training_history.csv"
+    csv_path.write_text(
+        "epoch,train_loss,val_loss,val_r2,val_pearson,val_mae_avg,grad_norm,lr,epoch_time,total_time,MAE_Phys_P0\n"
+        "1,1.0,1.0,0.0,0.0,1.0,0.1,0.001,0.1,0.1,1.0\n"
+        "2,0.9,0.9,0.1,0.1,0.9,0.1,0.001,0.1,0.2,0.9\n"
+        "3,0.8,0.8,0.2,0.2,0.8,0.1,0.001,0.1,0.3,0.8\n",
+        encoding="utf-8",
+    )
+    run("--epochs", "2", "--resume", str(tmp_path / "epoch_1_checkpoint"))
+    with csv_path.open("r", encoding="utf-8") as f:
+        epochs = [int(row["epoch"]) for row in csv.DictReader(f)]
+    assert epochs == [1, 2]
+
+    # Also verify empty 0-byte CSV does not crash resume
+    (tmp_path / "training_complete.flag").unlink(missing_ok=True)
+    csv_path.write_text("", encoding="utf-8")
+    run("--epochs", "2", "--resume", str(tmp_path / "epoch_1_checkpoint"))
+    with csv_path.open("r", encoding="utf-8") as f:
+        epochs2 = [int(row["epoch"]) for row in csv.DictReader(f)]
+    assert epochs2 == [2]
+
+
+def test_empty_train_dataloader_raises_value_error(monkeypatch, tmp_path):
+    """M7: Empty sharded train_dl must raise ValueError instead of ZeroDivisionError."""
+    from accelerate import Accelerator
+    from sklearn.preprocessing import StandardScaler
+    from torch.utils.data import DataLoader, TensorDataset
+
+    from wavedl import train
+
+    scaler = StandardScaler().fit(np.array([[1.0], [2.0]]))
+    empty_loader = DataLoader(
+        TensorDataset(torch.empty(0, 1), torch.empty(0, 1)), batch_size=2
+    )
+    val_loader = DataLoader(
+        TensorDataset(torch.ones(2, 1), torch.ones(2, 1)), batch_size=2
+    )
+    monkeypatch.setattr(
+        train,
+        "prepare_data",
+        lambda *a, **k: (empty_loader, val_loader, scaler, (1,), 1),
+    )
+    monkeypatch.setattr(
+        train, "_build_model_for_targets", lambda *a, **k: (_TinyVectorModel(), (1,))
+    )
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "train",
+            "--output_dir",
+            str(tmp_path),
+            "--workers",
+            "0",
+            "--precision",
+            "no",
+            "--epochs",
+            "1",
+            "--batch_size",
+            "2",
+        ],
+    )
+    args, _ = train.parse_args()
+    accelerator = Accelerator(cpu=True, mixed_precision="no")
+    try:
+        with pytest.raises(ValueError, match="0 batches per rank"):
+            train._run_training(args, accelerator)
+    finally:
+        accelerator.free_memory()
+        accelerator.state._reset_state()
+
+
+def test_hpo_rejects_ambiguous_4d_singleton_and_input_channels_one(tmp_path):
+    """M30: HPO must reject ambiguous 4D inputs upfront consistently with prepare_data."""
+    from wavedl.hpo import _detect_input_channels
+
+    shallow_3d = tmp_path / "shallow3d.npz"
+    np.savez(
+        shallow_3d,
+        input_train=np.zeros((6, 8, 32, 32), dtype=np.float32),
+        output_train=np.zeros((6, 1), dtype=np.float32),
+    )
+    with pytest.raises(ValueError, match="--single_channel"):
+        _detect_input_channels(str(shallow_3d), input_channels=1)
+    assert _detect_input_channels(str(shallow_3d), single_channel=True) == 1
+
+    singleton_4d = tmp_path / "singleton4d.npz"
+    np.savez(
+        singleton_4d,
+        input_train=np.zeros((6, 1, 32, 32), dtype=np.float32),
+        output_train=np.zeros((6, 1), dtype=np.float32),
+    )
+    with pytest.raises(ValueError, match="--single_channel"):
+        _detect_input_channels(str(singleton_4d))
+    assert _detect_input_channels(str(singleton_4d), single_channel=True) == 1
+
+
+def test_launcher_keyboard_interrupt_waits_without_duplicate_sigint(
+    monkeypatch, tmp_path
+):
+    """M6/H10: Interactive Ctrl-C must wait on child without sending a duplicate SIGINT."""
+    from wavedl import launcher
+
+    sent_signals = []
+
+    class _FakeProc:
+        def __init__(self):
+            self.wait_calls = 0
+            self._done = False
+
+        def poll(self):
+            return 0 if self._done else None
+
+        def send_signal(self, sig):
+            sent_signals.append(sig)
+            raise ValueError("Windows ValueError simulation")
+
+        def terminate(self):
+            sent_signals.append("terminate")
+            self._done = True
+
+        def kill(self):
+            sent_signals.append("kill")
+            self._done = True
+
+        def wait(self, timeout=None):
+            self.wait_calls += 1
+            if self.wait_calls == 1:
+                raise KeyboardInterrupt
+            self._done = True
+            return 130
+
+    fake_proc = _FakeProc()
+    monkeypatch.setattr(
+        sys, "argv", ["wavedl-train", "--num_gpus", "1", "--model", "cnn"]
+    )
+    monkeypatch.setattr(launcher, "setup_environment", lambda: None)
+    monkeypatch.setattr(launcher.subprocess, "Popen", lambda cmd: fake_proc)
+
+    code = launcher.main()
+    assert code == 130
+    assert sent_signals == []
+    assert fake_proc.wait_calls == 2
+
+
+def test_train_cv_forwards_fresh_compile_cache_and_interrupted_exit_75(
+    tmp_path, monkeypatch
+):
+    """H2 & M4: train.py --cv must forward fresh, isolate compile cache, and exit 75."""
+    import os
+
+    from wavedl import train
+    from wavedl.utils import cross_validation
+
+    data_npz = tmp_path / "cv_data.npz"
+    np.savez(
+        data_npz,
+        input_train=np.zeros((8, 16), dtype=np.float32),
+        output_train=np.zeros((8, 1), dtype=np.float32),
+    )
+
+    captured = {}
+
+    def fake_run_cv(**kwargs):
+        captured.update(kwargs)
+        captured["triton_cache"] = os.environ.get("TRITON_CACHE_DIR", "")
+        return {"_interrupted": True}
+
+    monkeypatch.setattr(cross_validation, "run_cross_validation", fake_run_cv)
+    monkeypatch.setenv("WAVEDL_CV_FOLD", "2")
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "wavedl-train",
+            "--model",
+            "cnn",
+            "--data_path",
+            str(data_npz),
+            "--output_dir",
+            str(tmp_path / "out"),
+            "--cv",
+            "2",
+            "--fresh",
+            "--compile",
+            "--epochs",
+            "1",
+            "--precision",
+            "no",
+            "--workers",
+            "0",
+        ],
+    )
+    with pytest.raises(SystemExit) as exc:
+        train.main()
+    assert exc.value.code == 75
+    assert captured["fresh"] is True
+    assert captured["compile_model"] is True
+    assert "cv_fold_2_pid_" in captured["triton_cache"]
+
+
+def test_save_best_checkpoint_broadcasts_rank0_error(tmp_path, monkeypatch):
+    """H15: Rank-0 checkpoint write failure must broadcast error instead of deadlocking peers."""
+    from unittest.mock import MagicMock
+
+    from wavedl import train
+
+    broadcast_payloads = []
+    monkeypatch.setattr(train.dist, "is_available", lambda: True)
+    monkeypatch.setattr(train.dist, "is_initialized", lambda: True)
+
+    def fake_broadcast(obj_list, src=0):
+        broadcast_payloads.append(list(obj_list))
+        if not accel.is_main_process:
+            obj_list[0] = "OSError: disk full"
+
+    monkeypatch.setattr(train.dist, "broadcast_object_list", fake_broadcast)
+
+    # Non-main rank receives broadcasted rank-0 error instead of hanging at barrier
+    accel = MagicMock()
+    accel.is_main_process = False
+    accel.num_processes = 2
+    args = MagicMock(output_dir=str(tmp_path), model="cnn", allow_pickle=False)
+    with pytest.raises(RuntimeError, match="disk full"):
+        train._save_best_checkpoint(
+            accelerator=accel,
+            model=MagicMock(),
+            args=args,
+            epoch=0,
+            best_val_loss=0.1,
+            in_shape=(4,),
+            out_dim=1,
+            scaler=MagicMock(target_shape_=(1,)),
+            logger=MagicMock(),
+        )
+    assert len(broadcast_payloads) >= 1
+
+
+def test_atomic_csv_file_removes_partial_on_error(tmp_path):
+    """LOW: Streaming manifest predictions.csv must not leave truncated files on error."""
+    from wavedl.test import _atomic_csv_file
+
+    target = tmp_path / "predictions.csv"
+    with pytest.raises(RuntimeError, match="mid-stream"), _atomic_csv_file(target) as f:
+        f.write("True_P0,Pred_P0\n1.0,1.0\n")
+        raise RuntimeError("mid-stream")
+    assert not target.exists()
+    assert list(tmp_path.glob("*.tmp.*")) == []
+
+
+def test_fresh_archives_legacy_pickle_checkpoint_without_allow_pickle(
+    tiny_training, tmp_path
+):
+    """--fresh must archive legacy v1.x training_meta.pkl runs without requiring --allow_pickle."""
+    import pickle
+
+    run, _, _ = tiny_training
+    legacy_ckpt = tmp_path / "best_checkpoint"
+    legacy_ckpt.mkdir()
+    torch.save({"w": torch.tensor([1.0])}, legacy_ckpt / "pytorch_model.bin")
+    with (legacy_ckpt / "training_meta.pkl").open("wb") as f:
+        pickle.dump({"epoch": 3, "best_val_loss": 0.5}, f)
+
+    run("--epochs", "1", "--fresh")
+    assert (tmp_path / "training_complete.flag").is_file()
+    archives = list((tmp_path / "previous_runs").iterdir())
+    assert len(archives) == 1
+    assert (archives[0] / "best_checkpoint" / "training_meta.pkl").is_file()
+
+
+def test_auto_resume_legacy_pickle_broadcasts_error_in_ddp(tmp_path, monkeypatch):
+    """Rank-0 --allow_pickle error during auto-resume discovery must broadcast to peers."""
+    import pickle
+    from unittest.mock import MagicMock
+
+    from wavedl import train
+
+    legacy_ckpt = tmp_path / "best_checkpoint"
+    legacy_ckpt.mkdir()
+    torch.save({"w": torch.tensor([1.0])}, legacy_ckpt / "pytorch_model.bin")
+    with (legacy_ckpt / "training_meta.pkl").open("wb") as f:
+        pickle.dump({"epoch": 3, "best_val_loss": 0.5}, f)
+
+    broadcasts = []
+    monkeypatch.setattr(train.dist, "is_available", lambda: True)
+    monkeypatch.setattr(train.dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(
+        train.dist,
+        "broadcast_object_list",
+        lambda obj_list, src=0: broadcasts.append(list(obj_list)),
+    )
+    monkeypatch.setattr(train, "wait_for_everyone", lambda _acc: None)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "train",
+            "--output_dir",
+            str(tmp_path),
+            "--workers",
+            "0",
+            "--precision",
+            "no",
+            "--epochs",
+            "1",
+        ],
+    )
+    args, _ = train.parse_args()
+    accel = MagicMock()
+    accel.is_main_process = True
+    accel.num_processes = 2
+    accel.device = torch.device("cpu")
+    accel.mixed_precision = "no"
+
+    with pytest.raises(ValueError, match="--allow_pickle"):
+        train._run_training(args, accel)
+    assert any(
+        entry and entry[0] and "--allow_pickle" in str(entry[0]) for entry in broadcasts
+    )
+
+
+def test_launcher_sigbreak_waits_gracefully_without_immediate_terminate(monkeypatch):
+    """Windows SIGBREAK must wait on child for checkpoint save instead of immediate terminate()."""
+    import signal
+
+    from wavedl import launcher
+
+    terminated = []
+    registered = {}
+
+    class _FakeProc:
+        def __init__(self):
+            self.wait_calls = 0
+            self._done = False
+
+        def poll(self):
+            return 0 if self._done else None
+
+        def terminate(self):
+            terminated.append("terminate")
+            self._done = True
+
+        def kill(self):
+            terminated.append("kill")
+            self._done = True
+
+        def wait(self, timeout=None):
+            self.wait_calls += 1
+            if self.wait_calls == 1:
+                registered[21](21, None)
+            self._done = True
+            return 0
+
+    fake_proc = _FakeProc()
+    monkeypatch.setattr(signal, "SIGBREAK", 21, raising=False)
+    monkeypatch.setattr(
+        launcher.signal,
+        "signal",
+        lambda sig, handler: (registered.__setitem__(sig, handler) or signal.SIG_DFL),
+    )
+    monkeypatch.setattr(
+        sys, "argv", ["wavedl-train", "--num_gpus", "1", "--model", "cnn"]
+    )
+    monkeypatch.setattr(launcher, "setup_environment", lambda: None)
+    monkeypatch.setattr(launcher.subprocess, "Popen", lambda cmd: fake_proc)
+
+    code = launcher.main()
+    assert code == 143
+    assert terminated == []
+    assert fake_proc.wait_calls == 2

@@ -256,8 +256,12 @@ def test_prepare_manifest_fixed_validation_no_cache_and_channel_inference(tmp_pa
     assert args.in_channels == 5
     np.testing.assert_array_equal(val_dl.dataset[0][1], scaler.transform(labels[:1])[0])
     assert not list((tmp_path / "cache").glob("*.dat"))
-    with (tmp_path / "cache" / "data_metadata.pkl").open("rb") as file:
-        metadata = pickle.load(file)
+    import json
+
+    with (tmp_path / "cache" / "data_metadata.json").open(
+        "r", encoding="utf-8"
+    ) as file:
+        metadata = json.load(file)
     assert metadata["in_channels"] == 5
     assert metadata["preprocessing"] == args.preprocessing
     assert metadata["val_data_path"] == str(validation)
@@ -618,20 +622,21 @@ def test_preprocessed_single_channel_volume_layout(tmp_path, input_shape, option
 
 
 def test_manifest_against_3d_checkpoint_raises_value_error(tmp_path, monkeypatch):
+    from wavedl.utils.checkpoint_io import save_training_meta
+
     path, _, _ = make_field_manifest(tmp_path, channels=1)
     ckpt = tmp_path / "ckpt3d"
     ckpt.mkdir()
-    with (ckpt / "training_meta.pkl").open("wb") as file:
-        pickle.dump(
-            {
-                "model_name": "resnet3d_18",
-                "in_shape": (8, 8, 6),
-                "in_channels": 1,
-                "out_dim": 1,
-                "target_shape": (1,),
-            },
-            file,
-        )
+    save_training_meta(
+        {
+            "model_name": "resnet3d_18",
+            "in_shape": (8, 8, 6),
+            "in_channels": 1,
+            "out_dim": 1,
+            "target_shape": (1,),
+        },
+        ckpt,
+    )
     monkeypatch.setattr(
         sys,
         "argv",
@@ -644,19 +649,20 @@ def test_manifest_against_3d_checkpoint_raises_value_error(tmp_path, monkeypatch
 def test_channels_last_detection_preserved_for_2d_single_channel_checkpoint(
     tmp_path, monkeypatch
 ):
+    from wavedl.utils.checkpoint_io import save_training_meta
+
     ckpt = tmp_path / "ckpt2d"
     ckpt.mkdir()
-    with (ckpt / "training_meta.pkl").open("wb") as file:
-        pickle.dump(
-            {
-                "model_name": "cnn",
-                "in_shape": (32, 32),
-                "in_channels": 1,
-                "out_dim": 1,
-                "target_shape": (1,),
-            },
-            file,
-        )
+    save_training_meta(
+        {
+            "model_name": "cnn",
+            "in_shape": (32, 32),
+            "in_channels": 1,
+            "out_dim": 1,
+            "target_shape": (1,),
+        },
+        ckpt,
+    )
     channels_last = tmp_path / "channels_last.npz"
     np.savez(
         channels_last,
@@ -918,19 +924,20 @@ def test_3d_multichannel_inference_preserves_checkpoint_channel_count(
     manifest = tmp_path / "test3d.txt"
     manifest.write_text(f"{x_shard.name}\t{y_shard.name}\n", encoding="utf-8")
 
+    from wavedl.utils.checkpoint_io import save_training_meta
+
     ckpt = tmp_path / "ckpt3d"
     ckpt.mkdir()
-    with (ckpt / "training_meta.pkl").open("wb") as file:
-        pickle.dump(
-            {
-                "model_name": "cnn",
-                "in_shape": (6, 8, 8),
-                "in_channels": 3,
-                "out_dim": 2,
-                "target_shape": (2,),
-            },
-            file,
-        )
+    save_training_meta(
+        {
+            "model_name": "cnn",
+            "in_shape": (6, 8, 8),
+            "in_channels": 3,
+            "out_dim": 2,
+            "target_shape": (2,),
+        },
+        ckpt,
+    )
 
     captured = {}
 
@@ -1608,3 +1615,146 @@ def test_safe_json_checkpoint_inference_never_invokes_pickle(tmp_path, monkeypat
     loaded_model, loaded_scaler = inference.load_checkpoint(ckpt, (4, 4), 1)
     assert loaded_model is not None
     np.testing.assert_allclose(loaded_scaler.mean_, scaler.mean_, rtol=0, atol=0)
+
+
+def test_manifest_inputs_empty_slice_returns_empty_float32_tensor(tmp_path):
+    """ManifestInputs[0:0] returns an empty tensor instead of crashing (M13)."""
+    from wavedl.utils.preprocessing import ManifestInputs, ShardManifestDataset
+
+    path, _, _ = make_field_manifest(tmp_path, channels=2)
+    with ManifestInputs(ShardManifestDataset(path)) as inputs:
+        empty = inputs[0:0]
+        assert empty.dtype == torch.float32
+        assert empty.shape == (0, *inputs.shape[1:])
+
+
+def test_array_dataset_rejects_invalid_rank_and_empty_inputs():
+    """_ArrayDataset validates input rank 2-5 and non-empty dimensions (M11)."""
+    from wavedl.utils.preprocessing import _ArrayDataset
+    from wavedl.utils.targets import create_target_scaler
+
+    sc = create_target_scaler(np.ones((4, 1)))
+    prep = {"input_transform": "none"}
+    with pytest.raises(ValueError, match="rank 2-5"):
+        _ArrayDataset(np.ones(4), np.ones((4, 1)), np.arange(4), prep, sc)
+    with pytest.raises(ValueError, match="rank 2-5"):
+        _ArrayDataset(np.ones((4, 0, 4)), np.ones((4, 1)), np.arange(4), prep, sc)
+
+
+def test_validate_range_rejects_overflow_span_and_warns_on_unused_ranges():
+    """_validate_range rejects inf span; unused range flags emit UserWarning."""
+    with pytest.raises(ValueError, match="finite MIN < MAX"):
+        preprocessing_from_args(
+            Namespace(target_scaling="minmax", target_range=[-1e308, 1e308])
+        )
+    with pytest.warns(UserWarning, match="--input_range"):
+        preprocessing_from_args(Namespace(input_range=[-1.0, 1.0]))
+    with pytest.warns(UserWarning, match="--target_range"):
+        preprocessing_from_args(Namespace(target_range=[0.0, 10.0]))
+
+
+def test_lazy_h5_mat_dataset_supports_transposed_2d_targets_and_num_workers(tmp_path):
+    """MAT v7.3 (1, N) row-vector targets work lazily with num_workers=0 and 2 (H7)."""
+    import h5py
+    from torch.utils.data import DataLoader
+
+    from wavedl.utils.data import memmap_worker_init_fn
+    from wavedl.utils.preprocessing import _LazyH5MatDataset, _try_open_lazy_h5_mat
+    from wavedl.utils.targets import create_target_scaler
+
+    mat_path = tmp_path / "row_vec.mat"
+    n_samples, length = 12, 8
+    logical_x = np.arange(n_samples * length, dtype=np.float32).reshape(
+        n_samples, length
+    )
+    logical_y = np.arange(n_samples, dtype=np.float32).reshape(1, n_samples)
+    with h5py.File(mat_path, "w") as f:
+        f.create_dataset("X", data=logical_x.T)  # (8, 12)
+        f.create_dataset("Y", data=logical_y.T)  # (12, 1) -> transposed view (1, 12)
+
+    spec = _try_open_lazy_h5_mat(str(mat_path))
+    assert spec is not None
+    fmt, handle, raw_in_shape, tgt_shape, transpose_2d = spec
+    handle.close()
+    assert transpose_2d is True
+    assert tgt_shape == (1,)
+
+    sc = create_target_scaler(logical_y.T)
+    ds = _LazyH5MatDataset(
+        str(mat_path),
+        fmt,
+        np.arange(n_samples),
+        {"input_transform": "none"},
+        sc,
+        raw_in_shape,
+        tgt_shape,
+        transpose_2d_outputs=True,
+    )
+    try:
+        x0, y0 = ds[0]
+        assert x0.shape == (1, length)
+        assert y0.shape == (1,)
+        loader = DataLoader(
+            ds,
+            batch_size=4,
+            shuffle=False,
+            num_workers=2,
+            worker_init_fn=memmap_worker_init_fn,
+        )
+        ys = torch.cat([yb for _, yb in loader], dim=0).numpy()
+        np.testing.assert_allclose(ys, sc.transform(logical_y.T), atol=1e-6)
+    finally:
+        ds.close()
+
+
+def test_shard_manifest_scaler_fitting_sorts_indices_and_num_workers(tmp_path):
+    """Manifest scaler fitting sorts shuffled tr_idx (M14) and loads with num_workers=2."""
+    from torch.utils.data import DataLoader
+
+    from wavedl.utils.data import memmap_worker_init_fn
+    from wavedl.utils.preprocessing import ShardManifestDataset
+
+    lines = []
+    for i in range(6):
+        xp = tmp_path / f"x_{i}.npy"
+        yp = tmp_path / f"y_{i}.npy"
+        np.save(xp, np.full((3, 2, 4, 4), float(i), dtype=np.float32))
+        np.save(yp, np.full((3, 1), float(i * 10), dtype=np.float32))
+        lines.append(f"{xp.name}\t{yp.name}")
+    manifest = tmp_path / "multi.txt"
+    manifest.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    observed_orders: list[np.ndarray] = []
+    orig_batches = ShardManifestDataset.target_batches
+
+    def _spy(self, indices=None, batch_size=64):
+        if indices is not None:
+            observed_orders.append(np.asarray(indices).copy())
+        return orig_batches(self, indices=indices, batch_size=batch_size)
+
+    args = args_for(manifest, workers=2, batch_size=3, seed=42)
+    orig = ShardManifestDataset.target_batches
+    ShardManifestDataset.target_batches = _spy
+    try:
+        train_dl, val_dl, _sc, _in_shape, _out_dim = prepare_data(
+            args,
+            logging.getLogger(__name__),
+            CPUAccelerator(),
+            cache_dir=str(tmp_path / "cache"),
+        )
+    finally:
+        ShardManifestDataset.target_batches = orig
+
+    assert observed_orders
+    assert all(np.all(np.diff(idx) >= 0) for idx in observed_orders)
+    # Also exercise real num_workers=2 DataLoader iteration
+    loader = DataLoader(
+        train_dl.dataset,
+        batch_size=3,
+        num_workers=2,
+        worker_init_fn=memmap_worker_init_fn,
+    )
+    batches = list(loader)
+    assert sum(len(xb) for xb, _ in batches) == len(train_dl.dataset)
+    train_dl.dataset.close()
+    val_dl.dataset.close()

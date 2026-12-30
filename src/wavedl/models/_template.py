@@ -26,10 +26,12 @@ See README.md "Adding Custom Models" section for more details.
 Author: Ductho Le (ductho.le@outlook.com)
 """
 
+from numbers import Integral
+
 import torch
 import torch.nn as nn
 
-from wavedl.models.base import BaseModel
+from wavedl.models.base import BaseModel, validate_dropout_rate
 from wavedl.models.registry import register_model  # noqa: F401 - template decorator
 
 
@@ -68,7 +70,7 @@ class TemplateModel(BaseModel):
         **kwargs,  # Accept extra kwargs for flexibility
     ):
         # REQUIRED: Call parent __init__ with in_shape and out_size
-        super().__init__(in_shape, out_size)
+        super().__init__(in_shape, out_size, in_channels=kwargs.get("in_channels"))
 
         if len(self.in_shape) != 2:
             raise ValueError(
@@ -78,9 +80,19 @@ class TemplateModel(BaseModel):
             raise ValueError(
                 f"TemplateModel requires spatial axes >= 16 (3 MaxPool2d(2) layers + BatchNorm2d), got {self.in_shape}."
             )
+        if (
+            isinstance(hidden_dim, bool)
+            or not isinstance(hidden_dim, (int, Integral))
+            or hidden_dim <= 0
+        ):
+            raise ValueError(
+                f"hidden_dim must be a positive integer, got {hidden_dim!r}."
+            )
+        hidden_dim = int(hidden_dim)
 
         if "dropout" in kwargs:
             dropout_rate = kwargs.pop("dropout")
+        dropout_rate = validate_dropout_rate(dropout_rate)
 
         # Store hyperparameters as attributes (optional but recommended)
         self.hidden_dim = hidden_dim

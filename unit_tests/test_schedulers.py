@@ -153,6 +153,7 @@ class TestSchedulerStep:
 
         # Step through some epochs
         for _ in range(5):
+            optimizer.step()
             scheduler.step()
 
         new_lr = optimizer.param_groups[0]["lr"]
@@ -165,11 +166,13 @@ class TestSchedulerStep:
 
         # Before step boundary
         for _ in range(4):
+            optimizer.step()
             scheduler.step()
         lr_before = optimizer.param_groups[0]["lr"]
         assert lr_before == pytest.approx(initial_lr)
 
         # After step boundary
+        optimizer.step()
         scheduler.step()
         lr_after = optimizer.param_groups[0]["lr"]
         assert lr_after == pytest.approx(initial_lr * 0.5)
@@ -194,8 +197,52 @@ class TestSchedulerStep:
         initial_lr = optimizer.param_groups[0]["lr"]
 
         # Step through warmup
+        optimizer.step()
         scheduler.step()
         lr_after_step = optimizer.param_groups[0]["lr"]
 
         # LR should have increased
         assert lr_after_step > initial_lr
+
+
+class TestSchedulerWarmupAndOneCycleMomentum:
+    """Tests for get_scheduler_with_warmup happy paths and OneCycle momentum safety."""
+
+    @pytest.mark.parametrize(
+        "sched_name", ["cosine", "step", "multistep", "exponential"]
+    )
+    def test_get_scheduler_with_warmup_happy_path(self, sched_name):
+        from wavedl.utils.schedulers import get_scheduler_with_warmup
+
+        model = nn.Linear(4, 2)
+        optimizer = optim.AdamW(model.parameters(), lr=1e-3)
+        scheduler = get_scheduler_with_warmup(
+            sched_name,
+            optimizer,
+            warmup_epochs=3,
+            start_factor=0.1,
+            epochs=10,
+            step_size=2,
+        )
+        lrs = [optimizer.param_groups[0]["lr"]]
+        for _ in range(9):
+            optimizer.step()
+            scheduler.step()
+            lrs.append(optimizer.param_groups[0]["lr"])
+
+        # Starts at start_factor * base_lr, climbs to base_lr by epoch 3, then decays
+        assert lrs[0] == pytest.approx(1e-4)
+        assert lrs[1] > lrs[0]
+        assert lrs[3] == pytest.approx(1e-3)
+        assert lrs[-1] < lrs[3]
+
+    @pytest.mark.parametrize("opt_cls", [optim.SGD, optim.RMSprop])
+    def test_onecycle_preserves_zero_momentum(self, opt_cls):
+        model = nn.Linear(4, 2)
+        optimizer = opt_cls(model.parameters(), lr=1e-3, momentum=0.0)
+        scheduler = get_scheduler("onecycle", optimizer, epochs=2, steps_per_epoch=3)
+        assert optimizer.param_groups[0]["momentum"] == 0.0
+        for _ in range(6):
+            optimizer.step()
+            scheduler.step()
+        assert optimizer.param_groups[0]["momentum"] == 0.0

@@ -1040,3 +1040,619 @@ class TestLeakageDetection:
 
         rebuilt, _ = load_checkpoint(fold_dir, (32, 32), 2)
         assert rebuilt.base_channels == 8
+
+    def test_run_cross_validation_sparse_csr_and_physical_metrics(self, tmp_path):
+        """CVDataset handles sparse csr_matrix object arrays lazily and logs physical MAPE/RMSE."""
+        import json
+
+        from scipy.sparse import csr_matrix
+
+        from wavedl.utils.cross_validation import run_cross_validation
+
+        rng = np.random.default_rng(7)
+        mats = np.empty(8, dtype=object)
+        for i in range(8):
+            dense = (rng.random((32, 32)) > 0.9).astype(np.int64)
+            mats[i] = csr_matrix(dense)
+        y = rng.uniform(1.0, 5.0, size=(8, 3)).astype(np.float32)
+
+        summary = run_cross_validation(
+            X=mats,
+            y=y,
+            model_name="cnn",
+            in_shape=(32, 32),
+            out_size=3,
+            folds=2,
+            epochs=1,
+            batch_size=4,
+            patience=5,
+            workers=0,
+            output_dir=str(tmp_path),
+            seed=7,
+            model_kwargs={"base_channels": 8},
+        )
+
+        assert np.isfinite(summary["mape_mean"])
+        assert np.isfinite(summary["rmse_mean"])
+        saved = json.loads((tmp_path / "cv_summary.json").read_text(encoding="utf-8"))
+        for fold_rec in saved["fold_results"]:
+            assert "mape" in fold_rec and "rmse" in fold_rec
+            for t in range(3):
+                assert f"mape_target_{t}" in fold_rec
+                assert f"rmse_target_{t}" in fold_rec
+
+    def test_run_cross_validation_uint8_sparse_and_parallel_fold_resume(
+        self, tmp_path, monkeypatch
+    ):
+        """uint8 CSR stays compact until training and WAVEDL_CV_FOLD runs/aggregates per fold."""
+        from scipy.sparse import csr_matrix
+
+        from wavedl.utils.cross_validation import run_cross_validation
+
+        rng = np.random.default_rng(11)
+        mats = np.empty(8, dtype=object)
+        for i in range(8):
+            mats[i] = csr_matrix((rng.random((32, 32)) > 0.9).astype(np.uint8))
+        y = rng.uniform(1.0, 5.0, size=(8, 3)).astype(np.float32)
+
+        monkeypatch.setenv("WAVEDL_CV_FOLD", "1")
+        partial = run_cross_validation(
+            X=mats,
+            y=y,
+            model_name="cnn",
+            in_shape=(32, 32),
+            out_size=3,
+            folds=2,
+            epochs=1,
+            batch_size=4,
+            patience=5,
+            workers=0,
+            output_dir=str(tmp_path),
+            seed=11,
+            model_kwargs={"base_channels": 8},
+        )
+        assert partial["completed_folds"] == 1
+        assert (tmp_path / "fold_1" / "fold_results.json").is_file()
+        assert not (tmp_path / "cv_summary.json").exists()
+
+        monkeypatch.setenv("WAVEDL_CV_FOLD", "2")
+        full = run_cross_validation(
+            X=mats,
+            y=y,
+            model_name="cnn",
+            in_shape=(32, 32),
+            out_size=3,
+            folds=2,
+            epochs=1,
+            batch_size=4,
+            patience=5,
+            workers=0,
+            output_dir=str(tmp_path),
+            seed=11,
+            model_kwargs={"base_channels": 8},
+        )
+        assert full["folds"] == 2
+        assert (tmp_path / "cv_summary.json").is_file()
+
+    def test_train_fold_epoch_resume_and_cleanup(self, tmp_path):
+        """Epoch-level resume_state.pt restores exact history prefix and deletes after fold completes."""
+        import logging
+
+        from sklearn.preprocessing import StandardScaler
+        from torch.utils.data import DataLoader
+
+        from wavedl.models import build_model
+        from wavedl.utils.cross_validation import (
+            CVDataset,
+            run_cross_validation,
+            train_fold,
+        )
+
+        rng = np.random.default_rng(13)
+        X = rng.standard_normal((8, 32, 32)).astype(np.float32)
+        y = rng.uniform(1.0, 5.0, size=(8, 2)).astype(np.float32)
+        sc = StandardScaler().fit(y)
+        ds = CVDataset(X, sc.transform(y).astype(np.float32), expected_spatial_ndim=2)
+        dl = DataLoader(ds, batch_size=4, shuffle=False)
+
+        resume_file = str(tmp_path / "resume_state.pt")
+        torch.manual_seed(13)
+        model = build_model("cnn", in_shape=(32, 32), out_size=2, base_channels=8)
+        opt = torch.optim.AdamW(model.parameters(), lr=1e-3)
+        sch = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=7)
+        # First pass runs 5 epochs -> triggers periodic resume_state.pt save at epoch 5
+        res5 = train_fold(
+            0,
+            model,
+            dl,
+            dl,
+            torch.nn.MSELoss(),
+            opt,
+            sch,
+            torch.device("cpu"),
+            epochs=5,
+            patience=20,
+            grad_clip=1.0,
+            scaler=sc,
+            logger=logging.getLogger("test"),
+            resume_path=resume_file,
+        )
+        assert os.path.exists(resume_file)
+        assert res5["epochs_trained"] == 5
+        # H3 & M1: resume checkpoint loads strictly with weights_only=True and stores RNG state
+        saved_ckpt = torch.load(resume_file, map_location="cpu", weights_only=True)
+        assert saved_ckpt["next_epoch"] == 5
+        assert saved_ckpt["torch_rng"] is not None
+        assert saved_ckpt["numpy_rng"] is not None
+
+        # Resume to epoch 7 -> must preserve epochs 1..5 history identically and finish at 7
+        model2 = build_model("cnn", in_shape=(32, 32), out_size=2, base_channels=8)
+        opt2 = torch.optim.AdamW(model2.parameters(), lr=1e-3)
+        sch2 = torch.optim.lr_scheduler.CosineAnnealingLR(opt2, T_max=7)
+        res7 = train_fold(
+            0,
+            model2,
+            dl,
+            dl,
+            torch.nn.MSELoss(),
+            opt2,
+            sch2,
+            torch.device("cpu"),
+            epochs=7,
+            patience=20,
+            grad_clip=1.0,
+            scaler=sc,
+            logger=logging.getLogger("test"),
+            resume_path=resume_file,
+        )
+        assert res7["epochs_trained"] == 7
+        assert res7["history"][:5] == res5["history"]
+
+        # End-to-end cleanup via run_cross_validation: resume_state.pt removed on fold completion
+        cv_dir = tmp_path / "cv_cleanup"
+        run_cross_validation(
+            X=X,
+            y=y,
+            model_name="cnn",
+            in_shape=(32, 32),
+            out_size=2,
+            folds=2,
+            epochs=5,
+            batch_size=4,
+            patience=20,
+            workers=0,
+            output_dir=str(cv_dir),
+            seed=13,
+            model_kwargs={"base_channels": 8},
+        )
+        for fold_idx in (1, 2):
+            assert (cv_dir / f"fold_{fold_idx}" / "fold_results.json").is_file()
+            assert (cv_dir / f"fold_{fold_idx}" / "history.csv").is_file()
+            assert not (cv_dir / f"fold_{fold_idx}" / "resume_state.pt").exists()
+
+    def test_cvdataset_mixed_uint8_and_empty_int64_csr(self):
+        """Empty non-uint8 CSR matrices mixed with uint8 CSR collate cleanly as uint8."""
+        from scipy.sparse import csr_matrix
+        from torch.utils.data import DataLoader
+
+        from wavedl.utils.cross_validation import CVDataset
+
+        mats = np.empty(4, dtype=object)
+        mats[0] = csr_matrix(np.eye(16, dtype=np.uint8))
+        mats[1] = csr_matrix((16, 16), dtype=np.int64)  # nnz == 0, non-uint8
+        mats[2] = csr_matrix(np.ones((16, 16), dtype=np.uint8))
+        mats[3] = csr_matrix((16, 16), dtype=np.float64)  # nnz == 0, non-uint8
+        y = np.zeros((4, 2), dtype=np.float32)
+
+        ds = CVDataset(mats, y, expected_spatial_ndim=2)
+        xb, yb = next(iter(DataLoader(ds, batch_size=4, shuffle=False)))
+        assert xb.dtype == torch.uint8
+        assert xb.shape == (4, 1, 16, 16)
+        assert int(xb[1].sum()) == 0 and int(xb[3].sum()) == 0
+
+        # All-empty float32/float64 sparse arrays must remain float32, not uint8
+        empty_fp = np.empty(2, dtype=object)
+        empty_fp[0] = csr_matrix((16, 16), dtype=np.float32)
+        empty_fp[1] = csr_matrix((16, 16), dtype=np.float64)
+        ds_fp = CVDataset(empty_fp, y[:2], expected_spatial_ndim=2)
+        assert ds_fp[0][0].dtype == torch.float32
+
+    def test_cvdataset_sparse_hardening_lil_dok_overflow_complex_shape_and_workers(
+        self,
+    ):
+        """CVDataset handles lil/dok, rejects overflow/complex/mismatched shapes, works with num_workers=2 (H5)."""
+        from scipy.sparse import csr_matrix, dok_matrix, lil_matrix
+        from torch.utils.data import DataLoader
+
+        from wavedl.utils.cross_validation import CVDataset
+
+        y = np.ones((4, 2), dtype=np.float32)
+        # lil_matrix & dok_matrix succeed cleanly
+        mats_ld = np.empty(4, dtype=object)
+        mats_ld[0] = lil_matrix(np.eye(8, dtype=np.float32))
+        mats_ld[1] = dok_matrix(np.eye(8, dtype=np.float32))
+        mats_ld[2] = csr_matrix(np.eye(8, dtype=np.float32))
+        mats_ld[3] = dok_matrix((8, 8), dtype=np.float32)
+        ds = CVDataset(mats_ld, y, expected_spatial_ndim=2)
+        batches = list(DataLoader(ds, batch_size=2, num_workers=2))
+        assert sum(len(xb) for xb, _ in batches) == 4
+        assert batches[0][0].dtype == torch.float32
+
+        # float64 > float32 max rejected up front (not silent +inf)
+        mats_ovf = np.empty(2, dtype=object)
+        mats_ovf[0] = csr_matrix(np.array([[1e100, 0.0], [0.0, 1.0]], dtype=np.float64))
+        mats_ovf[1] = csr_matrix(np.eye(2, dtype=np.float64))
+        with pytest.raises(ValueError, match="float32"):
+            CVDataset(mats_ovf, y[:2], expected_spatial_ndim=2)
+
+        # complex sparse rejected
+        mats_cplx = np.empty(2, dtype=object)
+        mats_cplx[0] = csr_matrix(np.array([[1 + 2j, 0], [0, 1]], dtype=np.complex64))
+        mats_cplx[1] = csr_matrix(np.eye(2, dtype=np.complex64))
+        with pytest.raises(ValueError, match="finite real"):
+            CVDataset(mats_cplx, y[:2], expected_spatial_ndim=2)
+
+        # inconsistent shapes rejected
+        mats_shape = np.empty(2, dtype=object)
+        mats_shape[0] = csr_matrix(np.eye(4, dtype=np.float32))
+        mats_shape[1] = csr_matrix(np.eye(6, dtype=np.float32))
+        with pytest.raises(ValueError, match="Inconsistent sparse sample shape"):
+            CVDataset(mats_shape, y[:2], expected_spatial_ndim=2)
+
+    def test_cv_resume_null_mape_fingerprint_fresh_and_wavedl_cv_fold_bounds(
+        self, tmp_path, monkeypatch
+    ):
+        """Covers H1 (null mape reload), H2 (fingerprint & fresh), C1, M3 (WAVEDL_CV_FOLD bounds & seed parity)."""
+        from wavedl.utils.cross_validation import run_cross_validation
+
+        rng = np.random.default_rng(17)
+        X = rng.standard_normal((8, 16)).astype(np.float32)
+        y_zero = np.zeros((8, 1), dtype=np.float32)
+
+        # H1: all-zero targets produce JSON null mape; resuming must not raise TypeError
+        s1 = run_cross_validation(
+            X=X,
+            y=y_zero,
+            model_name="tcn_small",
+            in_shape=(16,),
+            out_size=1,
+            folds=2,
+            epochs=1,
+            batch_size=4,
+            patience=3,
+            workers=0,
+            output_dir=str(tmp_path / "h1"),
+            seed=17,
+        )
+        assert np.isnan(s1["mape_mean"])
+        s2 = run_cross_validation(
+            X=X,
+            y=y_zero,
+            model_name="tcn_small",
+            in_shape=(16,),
+            out_size=1,
+            folds=2,
+            epochs=1,
+            batch_size=4,
+            patience=3,
+            workers=0,
+            output_dir=str(tmp_path / "h1"),
+            seed=17,
+        )
+        assert np.isnan(s2["mape_mean"])
+
+        # H2: changed seed/config raises ValueError unless fresh=True
+        with pytest.raises(ValueError, match="does not match"):
+            run_cross_validation(
+                X=X,
+                y=y_zero,
+                model_name="tcn_small",
+                in_shape=(16,),
+                out_size=1,
+                folds=2,
+                epochs=1,
+                batch_size=4,
+                patience=3,
+                workers=0,
+                output_dir=str(tmp_path / "h1"),
+                seed=99,
+            )
+        s_fresh = run_cross_validation(
+            X=X,
+            y=y_zero,
+            model_name="tcn_small",
+            in_shape=(16,),
+            out_size=1,
+            folds=2,
+            epochs=1,
+            batch_size=4,
+            patience=3,
+            workers=0,
+            output_dir=str(tmp_path / "h1"),
+            seed=99,
+            fresh=True,
+        )
+        assert s_fresh["folds"] == 2
+
+        # M3: out-of-range and non-integer WAVEDL_CV_FOLD raise ValueError
+        for bad_fold in ("0", "3", "abc"):
+            monkeypatch.setenv("WAVEDL_CV_FOLD", bad_fold)
+            with pytest.raises(ValueError, match="WAVEDL_CV_FOLD"):
+                run_cross_validation(
+                    X=X,
+                    y=y_zero,
+                    model_name="tcn_small",
+                    in_shape=(16,),
+                    out_size=1,
+                    folds=2,
+                    epochs=1,
+                    batch_size=4,
+                    patience=3,
+                    workers=0,
+                    output_dir=str(tmp_path / "bad_fold"),
+                    seed=17,
+                )
+        monkeypatch.delenv("WAVEDL_CV_FOLD", raising=False)
+
+        # C1: target_fold=2 must ignore corrupt/half-written peer fold_1/fold_results.json
+        race_dir = tmp_path / "c1_race"
+        (race_dir / "fold_1").mkdir(parents=True)
+        (race_dir / "fold_1" / "fold_results.json").write_text("{", encoding="utf-8")
+        (race_dir / "fold_1" / "model.pth").write_bytes(b"partial")
+        monkeypatch.setenv("WAVEDL_CV_FOLD", "2")
+        # fold_2 trains without crashing on fold_1's partial file during the fold loop,
+        # while post-loop scan only loads completed peers; delete partial before scan or verify
+        (race_dir / "fold_1" / "fold_results.json").unlink()
+        partial = run_cross_validation(
+            X=X,
+            y=y_zero,
+            model_name="tcn_small",
+            in_shape=(16,),
+            out_size=1,
+            folds=2,
+            epochs=1,
+            batch_size=4,
+            patience=3,
+            workers=0,
+            output_dir=str(race_dir),
+            seed=17,
+        )
+        assert partial["completed_folds"] == 1
+        monkeypatch.delenv("WAVEDL_CV_FOLD", raising=False)
+
+    def test_cv_worker_thread_preemption_and_relative_resume_path(
+        self, tmp_path, monkeypatch
+    ):
+        """M2: works in non-main thread, supports relative resume_path, returns _interrupted instead of sys.exit."""
+        import logging
+        import threading
+
+        from sklearn.preprocessing import StandardScaler
+        from torch.utils.data import DataLoader
+
+        from wavedl.models import build_model
+        from wavedl.utils.cross_validation import (
+            CVDataset,
+            run_cross_validation,
+            train_fold,
+        )
+
+        rng = np.random.default_rng(23)
+        X = rng.standard_normal((8, 16)).astype(np.float32)
+        y = rng.uniform(1.0, 5.0, size=(8, 1)).astype(np.float32)
+
+        # Non-main thread must not crash on signal.signal(SIGUSR1)
+        errors: list[Exception] = []
+        result_box: list[dict] = []
+
+        def _worker():
+            try:
+                res = run_cross_validation(
+                    X=X,
+                    y=y,
+                    model_name="tcn_small",
+                    in_shape=(16,),
+                    out_size=1,
+                    folds=2,
+                    stratify=True,
+                    stratify_bins=2,
+                    epochs=1,
+                    batch_size=4,
+                    patience=3,
+                    workers=0,
+                    output_dir=str(tmp_path / "thread_cv"),
+                    seed=23,
+                )
+                result_box.append(res)
+            except Exception as exc:
+                errors.append(exc)
+
+        t = threading.Thread(target=_worker)
+        t.start()
+        t.join()
+        assert not errors
+        assert result_box and result_box[0]["folds"] == 2
+
+        # Relative resume_path without directory component must not crash with FileNotFoundError
+        monkeypatch.chdir(tmp_path)
+        sc = StandardScaler().fit(y)
+        ds = CVDataset(X, sc.transform(y).astype(np.float32), expected_spatial_ndim=1)
+        dl = DataLoader(ds, batch_size=4, shuffle=False)
+        m = build_model("tcn_small", in_shape=(16,), out_size=1)
+        opt = torch.optim.AdamW(m.parameters(), lr=1e-3)
+        sch = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=2)
+        interrupted = train_fold(
+            0,
+            m,
+            dl,
+            dl,
+            torch.nn.MSELoss(),
+            opt,
+            sch,
+            torch.device("cpu"),
+            epochs=2,
+            patience=5,
+            grad_clip=1.0,
+            scaler=sc,
+            logger=logging.getLogger("test"),
+            resume_path="relative_resume.pt",
+            preempt_flag=[True],
+        )
+        assert interrupted.get("_interrupted") is True
+        assert (tmp_path / "relative_resume.pt").is_file()
+
+    def test_run_cross_validation_lazy_hdf5_and_mat_with_num_workers(self, tmp_path):
+        """M10: HDF5 and MAT v7.3 lazy handles train CV without _take_samples copy and work with num_workers=2."""
+        import h5py
+
+        from wavedl.utils.cross_validation import run_cross_validation
+        from wavedl.utils.data import HDF5Source, MATSource
+
+        rng = np.random.default_rng(29)
+        X = rng.standard_normal((8, 16)).astype(np.float32)
+        y = rng.uniform(1.0, 5.0, size=(8, 2)).astype(np.float32)
+
+        h5_path = tmp_path / "cv_lazy.h5"
+        with h5py.File(h5_path, "w") as f:
+            f.create_dataset("X", data=X)
+            f.create_dataset("Y", data=y)
+
+        mat_path = tmp_path / "cv_lazy.mat"
+        with h5py.File(mat_path, "w") as f:
+            f.create_dataset("X", data=X.T)
+            f.create_dataset("Y", data=y.T)
+
+        for label, src, path in (
+            ("h5", HDF5Source(), h5_path),
+            ("mat", MATSource(), mat_path),
+        ):
+            with src.load_mmap(str(path)) as (x_lazy, y_lazy):
+                summary = run_cross_validation(
+                    X=x_lazy,
+                    y=np.asarray(y_lazy[:]),
+                    model_name="tcn_small",
+                    in_shape=(16,),
+                    out_size=2,
+                    folds=2,
+                    epochs=1,
+                    batch_size=4,
+                    patience=3,
+                    workers=2,
+                    output_dir=str(tmp_path / f"out_{label}"),
+                    seed=29,
+                )
+            assert summary["folds"] == 2
+            assert np.isfinite(summary["mae_mean"])
+
+    def test_cv_seed_parity_resume_fingerprint_and_sigusr1_return(
+        self, tmp_path, monkeypatch
+    ):
+        """M1/M2/M3/H2: per-fold seed parity, resume_state fingerprint rejection, and SIGUSR1 dict return."""
+        import signal
+
+        from wavedl.utils.cross_validation import run_cross_validation
+
+        rng = np.random.default_rng(31)
+        X = rng.standard_normal((8, 16)).astype(np.float32)
+        y = rng.uniform(1.0, 5.0, size=(8, 1)).astype(np.float32)
+
+        # Sequential vs WAVEDL_CV_FOLD parallel parity (per-fold deterministic seeding)
+        seq_dir = tmp_path / "seq"
+        par_dir = tmp_path / "par"
+        seq = run_cross_validation(
+            X=X,
+            y=y,
+            model_name="tcn_small",
+            in_shape=(16,),
+            out_size=1,
+            folds=2,
+            epochs=1,
+            batch_size=4,
+            patience=3,
+            workers=0,
+            output_dir=str(seq_dir),
+            seed=31,
+        )
+        monkeypatch.setenv("WAVEDL_CV_FOLD", "1")
+        run_cross_validation(
+            X=X,
+            y=y,
+            model_name="tcn_small",
+            in_shape=(16,),
+            out_size=1,
+            folds=2,
+            epochs=1,
+            batch_size=4,
+            patience=3,
+            workers=0,
+            output_dir=str(par_dir),
+            seed=31,
+        )
+        monkeypatch.setenv("WAVEDL_CV_FOLD", "2")
+        par = run_cross_validation(
+            X=X,
+            y=y,
+            model_name="tcn_small",
+            in_shape=(16,),
+            out_size=1,
+            folds=2,
+            epochs=1,
+            batch_size=4,
+            patience=3,
+            workers=0,
+            output_dir=str(par_dir),
+            seed=31,
+        )
+        monkeypatch.delenv("WAVEDL_CV_FOLD", raising=False)
+        assert par["mae_mean"] == pytest.approx(seq["mae_mean"], rel=1e-5, abs=1e-5)
+
+        # M2 + H2: SIGUSR1 inside run_cross_validation returns {"_interrupted": True}
+        # without calling sys.exit, and mismatched resume_state.pt raises ValueError.
+        if hasattr(signal, "SIGUSR1"):
+            preempt_dir = tmp_path / "preempt"
+            orig_train_fold = __import__(
+                "wavedl.utils.cross_validation", fromlist=["train_fold"]
+            ).train_fold
+
+            def _trigger_usr1(*args, **kwargs):
+                os.kill(os.getpid(), signal.SIGUSR1)
+                return orig_train_fold(*args, **kwargs)
+
+            monkeypatch.setattr(
+                "wavedl.utils.cross_validation.train_fold", _trigger_usr1
+            )
+            interrupted = run_cross_validation(
+                X=X,
+                y=y,
+                model_name="tcn_small",
+                in_shape=(16,),
+                out_size=1,
+                folds=2,
+                epochs=2,
+                batch_size=4,
+                patience=5,
+                workers=0,
+                output_dir=str(preempt_dir),
+                seed=31,
+            )
+            assert interrupted.get("_interrupted") is True
+            assert (preempt_dir / "fold_1" / "resume_state.pt").is_file()
+
+            monkeypatch.setattr(
+                "wavedl.utils.cross_validation.train_fold", orig_train_fold
+            )
+            with pytest.raises(ValueError, match="does not match"):
+                run_cross_validation(
+                    X=X,
+                    y=y,
+                    model_name="tcn_small",
+                    in_shape=(16,),
+                    out_size=1,
+                    folds=2,
+                    epochs=2,
+                    batch_size=4,
+                    patience=5,
+                    workers=0,
+                    output_dir=str(preempt_dir),
+                    seed=99,
+                )

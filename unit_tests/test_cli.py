@@ -1085,14 +1085,23 @@ class TestLoadCheckpoint:
     """Tests for checkpoint loading functionality."""
 
     def test_load_checkpoint_success(self, temp_checkpoint_dir):
-        """Test successful checkpoint loading."""
+        """Test successful checkpoint loading (legacy .pkl requires allow_pickle=True)."""
         from wavedl.test import load_checkpoint
+
+        with pytest.raises(ValueError, match="--allow_pickle"):
+            load_checkpoint(
+                temp_checkpoint_dir,
+                in_shape=(64, 64),
+                out_size=5,
+                model_name="cnn",
+            )
 
         model, scaler = load_checkpoint(
             temp_checkpoint_dir,
             in_shape=(64, 64),
             out_size=5,
             model_name="cnn",
+            allow_pickle=True,
         )
 
         assert model is not None
@@ -1108,6 +1117,7 @@ class TestLoadCheckpoint:
             in_shape=(64, 64),
             out_size=5,
             model_name=None,  # Auto-detect
+            allow_pickle=True,
         )
 
         assert model is not None
@@ -1358,6 +1368,7 @@ class TestSafetensorsHandling:
                 in_shape=(64, 64),
                 out_size=5,
                 model_name="cnn",
+                allow_pickle=True,
             )
 
 
@@ -1462,14 +1473,14 @@ class TestAuditRegressions:
 
         from wavedl.models.cnn import CNN
         from wavedl.test import load_checkpoint
+        from wavedl.utils.checkpoint_io import save_scaler
 
         ckpt_dir = tmp_path / "best_checkpoint"
         ckpt_dir.mkdir()
 
         scaler = StandardScaler()
         scaler.fit(np.zeros((4, 3), dtype=np.float32))
-        with open(ckpt_dir / "scaler.pkl", "wb") as f:
-            pickle.dump(scaler, f)
+        save_scaler(scaler, ckpt_dir)
 
         m_old = CNN(in_shape=(32, 32), out_size=3)
         m_new = CNN(in_shape=(32, 32), out_size=3)

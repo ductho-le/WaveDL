@@ -23,12 +23,19 @@ Author: Ductho Le (ductho.le@outlook.com)
 """
 
 import copy
+from numbers import Integral
 from typing import Any, ClassVar
 
 import torch
 import torch.nn as nn
 
-from wavedl.models.base import BaseModel, SpatialShape, compute_num_groups
+from wavedl.models._pretrained_utils import make_batchnorm_singleton_safe
+from wavedl.models.base import (
+    BaseModel,
+    SpatialShape,
+    compute_num_groups,
+    validate_dropout_rate,
+)
 from wavedl.models.registry import register_model
 
 
@@ -194,26 +201,36 @@ class ResNetBase(BaseModel):
         dropout_rate: float = 0.1,
         **kwargs,
     ):
-        super().__init__(in_shape, out_size)
+        super().__init__(in_shape, out_size, in_channels=kwargs.get("in_channels"))
 
-        if (
-            not isinstance(layers, (list, tuple))
-            or len(layers) != 4
-            or any(
-                isinstance(n, bool) or not isinstance(n, int) or n <= 0 for n in layers
+        if isinstance(layers, (str, bytes)):
+            raise ValueError(
+                f"layers must be a 4-element sequence of positive integers, got {layers!r}"
             )
+        try:
+            layers_list = list(layers)
+        except TypeError as exc:
+            raise ValueError(
+                f"layers must be a 4-element sequence of positive integers, got {layers!r}"
+            ) from exc
+        if len(layers_list) != 4 or any(
+            isinstance(n, bool) or not isinstance(n, Integral) or n <= 0
+            for n in layers_list
         ):
             raise ValueError(
                 f"layers must be a 4-element sequence of positive integers, got {layers!r}"
             )
+        layers = [int(n) for n in layers_list]
         if (
             isinstance(base_width, bool)
-            or not isinstance(base_width, int)
+            or not isinstance(base_width, (int, Integral))
             or base_width <= 0
         ):
             raise ValueError(
                 f"base_width must be a positive integer, got {base_width!r}"
             )
+        base_width = int(base_width)
+        dropout_rate = validate_dropout_rate(dropout_rate)
         min_size = 8
         for i, s in enumerate(self.in_shape):
             if s < min_size:
@@ -361,9 +378,9 @@ class ResNet18(ResNetBase):
 
     def __init__(self, in_shape: SpatialShape, out_size: int, **kwargs):
         params = {
-            "block": BasicBlock,
             **copy.deepcopy(self._variant_defaults),
             **kwargs,
+            "block": BasicBlock,
         }
         super().__init__(in_shape=in_shape, out_size=out_size, **params)
 
@@ -393,9 +410,9 @@ class ResNet34(ResNetBase):
 
     def __init__(self, in_shape: SpatialShape, out_size: int, **kwargs):
         params = {
-            "block": BasicBlock,
             **copy.deepcopy(self._variant_defaults),
             **kwargs,
+            "block": BasicBlock,
         }
         super().__init__(in_shape=in_shape, out_size=out_size, **params)
 
@@ -425,9 +442,9 @@ class ResNet50(ResNetBase):
 
     def __init__(self, in_shape: SpatialShape, out_size: int, **kwargs):
         params = {
-            "block": Bottleneck,
             **copy.deepcopy(self._variant_defaults),
             **kwargs,
+            "block": Bottleneck,
         }
         super().__init__(in_shape=in_shape, out_size=out_size, **params)
 
@@ -477,7 +494,7 @@ class PretrainedResNetBase(BaseModel):
         freeze_backbone: bool = False,
         **kwargs,
     ):
-        super().__init__(in_shape, out_size)
+        super().__init__(in_shape, out_size, in_channels=kwargs.get("in_channels"))
 
         if not TORCHVISION_AVAILABLE:
             raise ImportError(
@@ -485,9 +502,9 @@ class PretrainedResNetBase(BaseModel):
                 "Install with: pip install torchvision"
             )
 
-        if len(in_shape) != 2:
+        if len(self.in_shape) != 2:
             raise ValueError(
-                f"Pretrained ResNet requires 2D input (H, W), got {len(in_shape)}D. "
+                f"Pretrained ResNet requires 2D input (H, W), got {len(self.in_shape)}D. "
                 "For 1D/3D data, use resnet18/resnet50 instead."
             )
 
@@ -498,6 +515,7 @@ class PretrainedResNetBase(BaseModel):
                     f"Pretrained ResNet requires each spatial axis >= {min_size}, "
                     f"but axis {i} has size {s}."
                 )
+        dropout_rate = validate_dropout_rate(dropout_rate)
 
         self.pretrained = pretrained
         self.dropout_rate = dropout_rate
@@ -526,6 +544,7 @@ class PretrainedResNetBase(BaseModel):
         adapt_first_conv_for_single_channel(
             self.backbone, "conv1", pretrained=pretrained
         )
+        make_batchnorm_singleton_safe(self.backbone)
 
         # Optionally freeze backbone
         if freeze_backbone:

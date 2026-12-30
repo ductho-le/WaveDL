@@ -18,7 +18,6 @@ multi-axis attention: block attention (local) + grid attention (global sparse).
 
 **Requirements**:
     - timm (for pretrained models and architecture)
-    - torchvision (fallback, limited support)
 
 Reference:
     Tu, Z., et al. (2022). MaxViT: Multi-Axis Vision Transformer.
@@ -33,7 +32,7 @@ import torch
 import torch.nn.functional as F
 
 from wavedl.models._pretrained_utils import build_regression_head
-from wavedl.models.base import BaseModel
+from wavedl.models.base import BaseModel, validate_dropout_rate
 from wavedl.models.registry import register_model
 
 
@@ -79,10 +78,13 @@ class MaxViTBase(BaseModel):
         dropout_rate: float = 0.3,
         **kwargs,
     ):
-        super().__init__(in_shape, out_size)
+        super().__init__(in_shape, out_size, in_channels=kwargs.get("in_channels"))
 
-        if len(in_shape) != 2:
-            raise ValueError(f"MaxViT requires 2D input (H, W), got {len(in_shape)}D")
+        if len(self.in_shape) != 2:
+            raise ValueError(
+                f"MaxViT requires 2D input (H, W), got {len(self.in_shape)}D"
+            )
+        dropout_rate = validate_dropout_rate(dropout_rate)
 
         self.pretrained = pretrained
         self.freeze_backbone = freeze_backbone
@@ -113,13 +115,17 @@ class MaxViTBase(BaseModel):
                 f"Failed to load MaxViT model '{model_name}': {e}"
             ) from e
 
-        # Adapt input channels (3 -> 1) before probing actual output width
+        # Adapt input channels (3 -> 1) before reading feature width
         self._adapt_input_channels()
-        from wavedl.models._pretrained_utils import infer_backbone_features
+        num_features = getattr(self.backbone, "num_features", None)
+        if isinstance(num_features, int) and not isinstance(num_features, bool):
+            in_features = num_features
+        else:
+            from wavedl.models._pretrained_utils import infer_backbone_features
 
-        in_features = infer_backbone_features(
-            self.backbone, self._target_size, in_channels=1
-        )
+            in_features = infer_backbone_features(
+                self.backbone, self._target_size, in_channels=1
+            )
 
         # Regression head
         self.head = build_regression_head(in_features, out_size, dropout_rate)
@@ -165,10 +171,24 @@ class MaxViTBase(BaseModel):
         target_h = max(self._divisor, math.ceil(h / self._divisor) * self._divisor)
         target_w = max(self._divisor, math.ceil(w / self._divisor) * self._divisor)
 
-        # Warn if resize significantly changes pixel count
+        # Warn if resize significantly changes pixel count or exceeds native size
+        # (timm scales MaxViT partition_size = img_size // 32, so exceeding native
+        # size increases window attention cost quadratically in area).
         original_pixels = h * w
         target_pixels = target_h * target_w
-        if target_pixels > original_pixels * 1.5:
+        if target_h > self._divisor or target_w > self._divisor:
+            import warnings
+
+            warnings.warn(
+                f"MaxViT input ({h}, {w}) rounded up to ({target_h}, {target_w}), "
+                f"exceeding native size {self._divisor}x{self._divisor}. Because "
+                f"timm scales attention partitions linearly with img_size, memory "
+                f"and compute scale quadratically in spatial area; consider "
+                f"resizing inputs to ({self._divisor}, {self._divisor}).",
+                UserWarning,
+                stacklevel=3,
+            )
+        elif target_pixels > original_pixels * 1.5:
             import warnings
 
             warnings.warn(

@@ -20,10 +20,10 @@ from __future__ import annotations
 import bisect
 import contextlib
 import os
-import pickle
+import warnings
 from collections import OrderedDict
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import numpy as np
 import torch
@@ -40,11 +40,11 @@ from .targets import (
 
 
 def _validate_range(bounds: Any, name: str) -> list[float]:
-    """Validate finite ``[MIN, MAX]`` bounds with ``MIN < MAX``."""
+    """Validate finite ``[MIN, MAX]`` bounds with ``MIN < MAX`` and finite span."""
     if bounds is None or len(bounds) != 2:
         raise ValueError(f"{name} requires MIN MAX bounds.")
     low, high = map(float, bounds)
-    if not np.isfinite([low, high]).all() or low >= high:
+    if not np.isfinite([low, high, high - low]).all() or low >= high:
         raise ValueError(f"{name} requires finite MIN < MAX, got {bounds}.")
     return [low, high]
 
@@ -81,8 +81,22 @@ def preprocessing_from_args(args: Any) -> dict[str, Any]:
     target_range = getattr(args, "target_range", None)
     if input_transform == "signed_log_minmax" or input_range is not None:
         input_range = _validate_range(input_range, "--input_range")
+        if input_transform == "none":
+            warnings.warn(
+                "--input_range was provided without --input_transform signed_log_minmax "
+                "and will be ignored.",
+                UserWarning,
+                stacklevel=2,
+            )
     if target_scaling == "minmax" or target_range is not None:
         target_range = _validate_range(target_range, "--target_range")
+        if target_scaling == "standard":
+            warnings.warn(
+                "--target_range was provided without --target_scaling minmax "
+                "and will be ignored.",
+                UserWarning,
+                stacklevel=2,
+            )
 
     return {
         "input_transform": input_transform,
@@ -171,9 +185,9 @@ def transform_inputs(
         return ((result - low_t) / span - 0.5) * 2.0
 
     arr = np.asarray(values, dtype=np.float64)
-    result = np.log1p(np.abs(k * arr)) * np.sign(arr)
-    result = ((result - low_t) / span - 0.5) * 2.0
-    return result.astype(np.float32, copy=False)
+    result_np = np.log1p(np.abs(k * arr)) * np.sign(arr)
+    result_np = ((result_np - low_t) / span - 0.5) * 2.0
+    return result_np.astype(np.float32, copy=False)
 
 
 def inverse_transform_inputs(values: Any, preprocessing: dict[str, Any] | None) -> Any:
@@ -207,8 +221,8 @@ def inverse_transform_inputs(values: Any, preprocessing: dict[str, Any] | None) 
         return torch.sign(signed_log) * torch.expm1(torch.abs(signed_log)) / k
 
     arr = np.asarray(values, dtype=np.float64)
-    signed_log = (arr / 2.0 + 0.5) * span + low_t
-    return np.sign(signed_log) * np.expm1(np.abs(signed_log)) / k
+    signed_log_np = (arr / 2.0 + 0.5) * span + low_t
+    return np.sign(signed_log_np) * np.expm1(np.abs(signed_log_np)) / k
 
 
 class MinMaxTargetScaler:
@@ -309,14 +323,17 @@ class ShardManifestDataset(Dataset):
         self.max_open_shards = max(2, int(max_open_shards))
         self._maps: OrderedDict[tuple[int, bool], np.ndarray] = OrderedDict()
 
+        in_shape_found: tuple[int, ...] | None = None
+        tgt_shape_found: tuple[int, ...] | None = None
+
         if _validated_spec is not None:
             paths_list, ends_list, in_shape, tgt_shape, self.target_dtype = (
                 _validated_spec
             )
             self.paths = list(paths_list)
             self.ends = list(ends_list)
-            self.input_shape: tuple[int, ...] | None = in_shape
-            self.target_shape: tuple[int, ...] | None = tgt_shape
+            in_shape_found = in_shape
+            tgt_shape_found = tgt_shape
             total = self.ends[-1]
         else:
             from .data import _physical_target_dtype
@@ -324,8 +341,6 @@ class ShardManifestDataset(Dataset):
             self.paths = []
             self.ends = []
             total = 0
-            self.input_shape = None
-            self.target_shape = None
             self.target_dtype = np.dtype(np.float32)
 
             for line_number, line in enumerate(
@@ -363,15 +378,14 @@ class ShardManifestDataset(Dataset):
                         raise ValueError(
                             f"Input/target shard mismatch: {x.shape} and {y.shape}."
                         )
-                    if self.input_shape is not None and (
-                        self.input_shape != tuple(x.shape[1:])
-                        or self.target_shape != shape
+                    if in_shape_found is not None and (
+                        in_shape_found != tuple(x.shape[1:]) or tgt_shape_found != shape
                     ):
                         raise ValueError(
                             "All manifest shards must share the same input and target sample shapes."
                         )
-                    self.input_shape = tuple(x.shape[1:])
-                    self.target_shape = shape
+                    in_shape_found = tuple(x.shape[1:])
+                    tgt_shape_found = shape
                     self.target_dtype = np.result_type(
                         self.target_dtype, _physical_target_dtype(y.dtype)
                     )
@@ -382,11 +396,13 @@ class ShardManifestDataset(Dataset):
                     _close_memmap(x)
                     _close_memmap(y)
 
-        if total == 0 or self.input_shape is None or self.target_shape is None:
+        if total == 0 or in_shape_found is None or tgt_shape_found is None:
             raise ValueError(f"Empty shard manifest: {self.path}")
+        self.input_shape: tuple[int, ...] = in_shape_found
+        self.target_shape: tuple[int, ...] = tgt_shape_found
         self.indices = np.arange(total) if indices is None else np.asarray(indices)
         self.in_channels = self.input_shape[0]
-        self.shape = (total, *self.input_shape)
+        self.shape = (len(self.indices), *self.input_shape)
 
     def clone_with(
         self,
@@ -514,7 +530,7 @@ class ManifestInputs(Dataset):
     def __enter__(self) -> ManifestInputs:
         return self
 
-    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> bool:
+    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> Literal[False]:
         self.close()
         return False
 
@@ -523,7 +539,10 @@ class ManifestInputs(Dataset):
 
     def __getitem__(self, index: int | slice) -> torch.Tensor:
         if isinstance(index, slice):
-            return torch.stack([self[i] for i in range(*index.indices(len(self)))])
+            idx_range = range(*index.indices(len(self)))
+            if not idx_range:
+                return torch.empty((0, *self.shape[1:]), dtype=torch.float32)
+            return torch.stack([self[i] for i in idx_range])
         return torch.from_numpy(self.source._sample(index))
 
 
@@ -544,7 +563,7 @@ class ManifestTargets:
     def __enter__(self) -> ManifestTargets:
         return self
 
-    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> bool:
+    def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> Literal[False]:
         self.close()
         return False
 
@@ -615,6 +634,10 @@ class _ArrayDataset(Dataset):
         single_channel: bool = False,
     ) -> None:
         self.x, self.y = x, canonicalize_targets(y)
+        if not (2 <= self.x.ndim <= 5) or any(size == 0 for size in self.x.shape):
+            raise ValueError(
+                f"Inputs must be a non-empty array of rank 2-5, got {self.x.shape}."
+            )
         if len(self.x) != len(self.y):
             raise ValueError(
                 f"Input/output sample mismatch: {len(self.x)} inputs and {len(self.y)} targets."
@@ -862,12 +885,13 @@ def prepare_preprocessed_data(
                 return MinMaxTargetScaler(config["target_range"], shape)
             if manifest:
                 assert source is not None
+                sorted_tr_idx = np.sort(tr_idx)
                 if len(shape) == 3:
                     return SpatialTargetScaler().fit_batches(
-                        source.target_batches(tr_idx)
+                        source.target_batches(sorted_tr_idx)
                     )
                 return create_target_scaler(
-                    np.concatenate(list(source.target_batches(tr_idx)), axis=0)
+                    np.concatenate(list(source.target_batches(sorted_tr_idx)), axis=0)
                 )
             if lazy_train is not None:
                 _, handle, _, _, transpose_2d = lazy_train
@@ -925,7 +949,7 @@ def prepare_preprocessed_data(
             *,
             input_channels: int | None,
             single_channel: bool,
-        ) -> Dataset:
+        ) -> ShardManifestDataset | _LazyH5MatDataset | _ArrayDataset:
             if str(path).lower().endswith(".txt"):
                 return ShardManifestDataset(path, config, scaler)
             lazy_val = _try_open_lazy_h5_mat(path)
@@ -963,16 +987,18 @@ def prepare_preprocessed_data(
                 single_channel=single_channel,
             )
 
+        train_ds: ShardManifestDataset | _LazyH5MatDataset | _ArrayDataset
+        val_ds: ShardManifestDataset | _LazyH5MatDataset | _ArrayDataset
         if manifest:
             assert source is not None
-            train_ds: Dataset = source.clone_with(
+            train_ds = source.clone_with(
                 preprocessing=config, scaler=scaler, indices=tr_idx
             )
             if val_path and not str(val_path).lower().endswith(".txt"):
                 is_single_ch_3d = (
                     train_ds.in_channels == 1 and len(train_ds.input_shape) == 4
                 )
-                val_ds: Dataset = _build_val_dataset(
+                val_ds = _build_val_dataset(
                     val_path,
                     input_channels=(
                         train_ds.in_channels
@@ -991,45 +1017,70 @@ def prepare_preprocessed_data(
                 )
         elif lazy_train is not None:
             t_fmt, _, t_in_shape, t_tgt_shape, t_t2d = lazy_train
-            lazy_kwargs = {
-                "preprocessing": config,
-                "scaler": scaler,
-                "raw_input_shape": t_in_shape,
-                "target_shape": t_tgt_shape,
-                "transpose_2d_outputs": t_t2d,
-                "input_channels": getattr(args, "input_channels", None),
-                "single_channel": getattr(args, "single_channel", False),
-            }
-            train_ds = _LazyH5MatDataset(args.data_path, t_fmt, tr_idx, **lazy_kwargs)
+            arg_in_channels = getattr(args, "input_channels", None)
+            arg_single_channel = bool(getattr(args, "single_channel", False))
+            train_ds = _LazyH5MatDataset(
+                args.data_path,
+                t_fmt,
+                tr_idx,
+                config,
+                scaler,
+                t_in_shape,
+                t_tgt_shape,
+                transpose_2d_outputs=t_t2d,
+                input_channels=arg_in_channels,
+                single_channel=arg_single_channel,
+            )
             if val_path:
                 val_ds = _build_val_dataset(
                     val_path,
-                    input_channels=getattr(args, "input_channels", None),
-                    single_channel=getattr(args, "single_channel", False),
+                    input_channels=arg_in_channels,
+                    single_channel=arg_single_channel,
                 )
             else:
                 assert val_idx is not None
                 val_ds = _LazyH5MatDataset(
-                    args.data_path, t_fmt, val_idx, **lazy_kwargs
+                    args.data_path,
+                    t_fmt,
+                    val_idx,
+                    config,
+                    scaler,
+                    t_in_shape,
+                    t_tgt_shape,
+                    transpose_2d_outputs=t_t2d,
+                    input_channels=arg_in_channels,
+                    single_channel=arg_single_channel,
                 )
         else:
             assert x is not None and targets is not None
-            kwargs = {
-                "preprocessing": config,
-                "scaler": scaler,
-                "input_channels": getattr(args, "input_channels", None),
-                "single_channel": getattr(args, "single_channel", False),
-            }
-            train_ds = _ArrayDataset(x, targets, tr_idx, **kwargs)
+            arg_in_channels = getattr(args, "input_channels", None)
+            arg_single_channel = bool(getattr(args, "single_channel", False))
+            train_ds = _ArrayDataset(
+                x,
+                targets,
+                tr_idx,
+                config,
+                scaler,
+                input_channels=arg_in_channels,
+                single_channel=arg_single_channel,
+            )
             if val_path:
                 val_ds = _build_val_dataset(
                     val_path,
-                    input_channels=getattr(args, "input_channels", None),
-                    single_channel=getattr(args, "single_channel", False),
+                    input_channels=arg_in_channels,
+                    single_channel=arg_single_channel,
                 )
             else:
                 assert val_idx is not None
-                val_ds = _ArrayDataset(x, targets, val_idx, **kwargs)
+                val_ds = _ArrayDataset(
+                    x,
+                    targets,
+                    val_idx,
+                    config,
+                    scaler,
+                    input_channels=arg_in_channels,
+                    single_channel=arg_single_channel,
+                )
     finally:
         if source is not None:
             source.close()
@@ -1050,29 +1101,30 @@ def prepare_preprocessed_data(
     args.in_channels = train_ds.in_channels
 
     if accelerator.is_main_process:
+        from .checkpoint_io import _atomic_json_dump
+
         os.makedirs(cache_dir, exist_ok=True)
         save_scaler(scaler, cache_dir)
-        meta_path = Path(cache_dir) / "data_metadata.pkl"
-        meta_tmp = meta_path.with_suffix(".pkl.tmp")
-        with meta_tmp.open("wb") as file:
-            pickle.dump(
-                {
-                    "source": "manifest"
-                    if manifest
-                    else "lazy_preprocessed"
-                    if lazy_train is not None
-                    else "preprocessed",
-                    "shape": (n, *train_ds.input_shape),
-                    "in_channels": args.in_channels,
-                    "target_shape": shape,
-                    "out_dim": shape[0],
-                    "preprocessing": config,
-                    "val_data_path": val_path,
-                    "cache_complete": True,
-                },
-                file,
-            )
-        meta_tmp.replace(meta_path)
+        meta_json = Path(cache_dir) / "data_metadata.json"
+        _atomic_json_dump(
+            {
+                "source": "manifest"
+                if manifest
+                else "lazy_preprocessed"
+                if lazy_train is not None
+                else "preprocessed",
+                "shape": (n, *train_ds.input_shape),
+                "in_channels": args.in_channels,
+                "target_shape": shape,
+                "out_dim": shape[0],
+                "preprocessing": config,
+                "val_data_path": val_path,
+                "cache_complete": True,
+            },
+            meta_json,
+        )
+        with contextlib.suppress(OSError):
+            (Path(cache_dir) / "data_metadata.pkl").unlink(missing_ok=True)
         logger.info(
             "Preprocessing: %s; train=%d validation=%d (fixed=%s, lazy=%s); no shard data cache",
             config,

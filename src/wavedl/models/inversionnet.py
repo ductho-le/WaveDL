@@ -30,7 +30,6 @@ Architectural inspiration:
 Author: Ductho Le (ductho.le@outlook.com)
 """
 
-from math import isfinite
 from numbers import Integral
 from typing import Any
 
@@ -38,7 +37,13 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from wavedl.models.base import BaseModel, SpatialShape, compute_num_groups
+from wavedl.models._pretrained_utils import SingletonSafeBatchNorm2d
+from wavedl.models.base import (
+    BaseModel,
+    SpatialShape,
+    compute_num_groups,
+    validate_dropout_rate,
+)
 from wavedl.models.registry import register_model
 
 
@@ -47,28 +52,7 @@ VALID_NORMS = ("gn", "bn", "none")
 VALID_ACTIVATIONS = (None, "tanh")
 VALID_UPSAMPLE_MODES = ("bilinear", "nearest")
 
-
-class _SingletonSafeBatchNorm2d(nn.BatchNorm2d):
-    """BatchNorm2d that safely falls back to running stats on ``(1, C, 1, 1)`` batches."""
-
-    def forward(self, input: torch.Tensor) -> torch.Tensor:
-        if (
-            self.training
-            and input.shape[0] == 1
-            and input.shape[2] == 1
-            and input.shape[3] == 1
-        ):
-            return F.batch_norm(
-                input,
-                self.running_mean,
-                self.running_var,
-                self.weight,
-                self.bias,
-                training=False,
-                momentum=0.0,
-                eps=self.eps,
-            )
-        return super().forward(input)
+_SingletonSafeBatchNorm2d = SingletonSafeBatchNorm2d
 
 
 def _make_norm2d(
@@ -306,7 +290,7 @@ class _InversionNetBase(BaseModel):
         output_activation: str | None = None,
         **kwargs: Any,
     ) -> None:
-        super().__init__(in_shape, out_size)
+        super().__init__(in_shape, out_size, in_channels=in_channels)
         if len(self.in_shape) != 2:
             raise ValueError(
                 f"{self.__class__.__name__} requires 2D input (H, W), "
@@ -319,16 +303,7 @@ class _InversionNetBase(BaseModel):
             "bottleneck_grid", bottleneck_grid
         )
 
-        if (
-            isinstance(dropout_rate, bool)
-            or not isinstance(dropout_rate, (int, float))
-            or not isfinite(dropout_rate)
-            or not (0.0 <= float(dropout_rate) < 1.0)
-        ):
-            raise ValueError(
-                f"dropout_rate must be a finite number in [0, 1), got {dropout_rate!r}."
-            )
-        self.dropout_rate = float(dropout_rate)
+        self.dropout_rate = validate_dropout_rate(dropout_rate)
 
         if norm not in VALID_NORMS:
             raise ValueError(f"Unsupported norm {norm!r}; choose from {VALID_NORMS}.")

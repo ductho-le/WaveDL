@@ -162,7 +162,9 @@ def _peek_array_input_shape(
                 if inp_key is not None and f"{inp_key}.npy" in names:
                     with zf.open(f"{inp_key}.npy") as member:
                         version = np_format.read_magic(member)
-                        shape, _, dtype = np_format._read_array_header(member, version)
+                        shape, _, dtype = np_format._read_array_header(  # type: ignore[attr-defined]
+                            member, version
+                        )
                     if dtype != object:
                         return tuple(int(d) for d in shape)
         except Exception:
@@ -213,6 +215,9 @@ def _detect_input_channels(
         return input_channels if input_channels is not None else 1
 
     ndim = len(raw_shape)
+    is_ambiguous_4d = (
+        ndim == 4 and raw_shape[1] <= 16 and raw_shape[2] > 16 and raw_shape[3] > 16
+    )
     if input_channels is not None:
         if ndim >= 5 or (ndim in (3, 4) and input_channels > 1):
             if raw_shape[1] != input_channels:
@@ -220,6 +225,12 @@ def _detect_input_channels(
                     f"Requested --input_channels={input_channels}, "
                     f"but input data has shape {raw_shape} (axis 1 = {raw_shape[1]})."
                 )
+        elif input_channels == 1 and is_ambiguous_4d and not single_channel:
+            raise ValueError(
+                f"Ambiguous 4D input shape {raw_shape} with --input_channels 1. "
+                "For single-channel shallow 3D volumes, pass --single_channel; "
+                "for single-channel 2D inputs, reshape to (N, H, W)."
+            )
         return int(input_channels)
 
     if ndim >= 5:
@@ -231,6 +242,12 @@ def _detect_input_channels(
                 f"Input appears to be channels-last format: {raw_shape}. "
                 "WaveDL expects channels-first (N, C, H, W). "
                 "If this is a shallow 3D volume, pass --single_channel."
+            )
+        if raw_shape[1] == 1 and is_ambiguous_4d:
+            raise ValueError(
+                f"Ambiguous 4D input shape {raw_shape}: axis 1 is 1 while H, W > 16. "
+                "Pass --single_channel for a 3D volume (N, 1, H, W), or "
+                "reshape single-channel 2D inputs to (N, H, W)."
             )
         if raw_shape[1] <= 16:
             return int(raw_shape[1])
@@ -555,6 +572,19 @@ def create_objective(args):
             except Exception as e:
                 print(f"Trial {trial.number}: Error - {e}")
                 raise
+            finally:
+                import gc
+
+                gc.collect()
+                try:
+                    import torch as _torch
+
+                    if _torch.cuda.is_available():
+                        _torch.cuda.empty_cache()
+                    elif hasattr(_torch, "mps") and _torch.backends.mps.is_available():
+                        _torch.mps.empty_cache()
+                except Exception:
+                    pass
 
         # ==================================================================
         # SUBPROCESS MODE (default): GPU memory isolation, no pruning
@@ -1132,6 +1162,7 @@ Examples:
                     workers=0,
                     seed=args.seed,
                     cache_validate="fast",
+                    input_channels=_trial_input_channels(args),
                     single_channel=args.single_channel,
                     allow_pickle=args.allow_pickle,
                 )

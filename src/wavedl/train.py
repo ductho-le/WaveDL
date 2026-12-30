@@ -48,7 +48,7 @@ from wavedl.utils import setup_hpc_cache_dirs
 setup_hpc_cache_dirs()
 
 
-def _setup_per_rank_compile_cache() -> None:
+def _setup_per_rank_compile_cache(extra_tag: str | None = None) -> None:
     """Set per-GPU Triton/Inductor cache to prevent multi-process race warnings.
 
     When using torch.compile with multiple GPUs, all processes try to write to
@@ -62,6 +62,8 @@ def _setup_per_rank_compile_cache() -> None:
     host = socket.gethostname().split(".")[0] or "node"
     rank = os.environ.get("RANK", os.environ.get("LOCAL_RANK", "0"))
     rank_suffix = f"{host}_rank_{rank}"
+    if extra_tag:
+        rank_suffix = f"{rank_suffix}_{extra_tag}"
 
     for env_var, default_dir in (
         ("TRITON_CACHE_DIR", ".triton_cache"),
@@ -99,11 +101,13 @@ import threading
 import time
 import warnings
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 
 if TYPE_CHECKING:
     import optuna
+
+    from wavedl.models.base import BaseModel
 
 
 # Suppress Pydantic warnings from accelerate's internal Field() usage
@@ -122,7 +126,7 @@ import numpy as np
 import pandas as pd
 import torch
 import torch.distributed as dist
-from accelerate import Accelerator
+from accelerate import Accelerator, InitProcessGroupKwargs
 from accelerate.utils import set_seed
 from sklearn.metrics import r2_score
 from tqdm.auto import tqdm
@@ -236,7 +240,7 @@ def _build_model_for_targets(
     *,
     model_kwargs: dict[str, Any] | None = None,
     **kwargs,
-) -> tuple[torch.nn.Module, tuple[int, ...]]:
+) -> tuple[BaseModel, tuple[int, ...]]:
     """Build a vector or field model from the fitted target scaler."""
 
     target_shape = scaler_target_shape(scaler, out_dim)
@@ -265,7 +269,7 @@ def _build_model_for_targets(
         build_kwargs["out_shape"] = target_shape
 
     model = build_model(model_name, in_shape=in_shape, out_size=out_dim, **build_kwargs)
-    return model, target_shape
+    return cast("BaseModel", model), target_shape
 
 
 def _build_selection_objective(
@@ -505,6 +509,59 @@ def _flag_nonfinite_loss(loss: torch.Tensor, nonfinite: torch.Tensor) -> torch.T
     return nonfinite | ~torch.isfinite(loss.detach()).all()
 
 
+def _rescale_accumulation_window(
+    model: torch.nn.Module,
+    samples: int,
+    nominal_batch_size: int,
+    accelerator: Accelerator,
+) -> bool:
+    """Rescale gradients only when an accumulation window is smaller than nominal.
+
+    Micro-batch losses are back-propagated with weight ``batch / nominal``, so
+    a full window already holds the sample-mean gradient. Standard full
+    non-final windows require no GPU sync or collective; only partial windows
+    (or the final window under DDP) reduce sample counts and unscale FP16
+    gradients before rescaling to the true sample mean.
+
+    Returns:
+        True if ``accelerator.unscale_gradients()`` was invoked before rescaling
+        a partial window (so gradient clipping must not unscale again).
+    """
+    expected_local = accelerator.gradient_accumulation_steps * nominal_batch_size
+    if accelerator.num_processes <= 1:
+        if samples == expected_local:
+            return False
+        total = samples
+    else:
+        end_of_dl = bool(
+            getattr(
+                getattr(accelerator, "gradient_state", None),
+                "end_of_dataloader",
+                False,
+            )
+        )
+        if samples == expected_local and not end_of_dl:
+            return False
+        total = int(
+            accelerator.reduce(
+                torch.as_tensor(samples, device=accelerator.device, dtype=torch.int64),
+                reduction="sum",
+            ).item()
+        )
+
+    expected = accelerator.num_processes * expected_local
+    if total != expected:
+        # Unscale FP16 gradients BEFORE multiplying by factor > 1 so large
+        # GradScaler factors cannot overflow FP16/FP32 gradient buffers.
+        accelerator.unscale_gradients()
+        factor = expected / total
+        for parameter in model.parameters():
+            if parameter.grad is not None:
+                parameter.grad.mul_(factor)
+        return True
+    return False
+
+
 def _finalize_accumulation_window(
     model: torch.nn.Module,
     samples: int,
@@ -512,18 +569,7 @@ def _finalize_accumulation_window(
     nominal_batch_size: int,
     accelerator: Accelerator,
 ) -> bool:
-    """Validate and rescale one optimizer update's accumulated gradients.
-
-    Micro-batch losses are back-propagated with weight ``batch / nominal``, so
-    a full window already holds the sample-mean gradient. A single collective
-    per update checks every rank's losses and counts samples, before the
-    optimizer can consume non-finite gradients. Only partial windows (e.g. the
-    last batch of an epoch) need rescaling to the true sample mean.
-
-    Returns:
-        True if ``accelerator.unscale_gradients()`` was already invoked before
-        rescaling a partial window (so gradient clipping must not unscale again).
-    """
+    """Validate and rescale one optimizer update's accumulated gradients."""
     stats = torch.stack(
         [
             torch.as_tensor(samples, device=accelerator.device, dtype=torch.int64),
@@ -539,8 +585,6 @@ def _finalize_accumulation_window(
         * nominal_batch_size
     )
     if total != expected:
-        # Unscale FP16 gradients BEFORE multiplying by factor > 1 so large
-        # GradScaler factors cannot overflow FP16/FP32 gradient buffers.
         accelerator.unscale_gradients()
         factor = expected / total
         for parameter in model.parameters():
@@ -1060,8 +1104,19 @@ _CHECKPOINT_WEIGHT_FILES = (
 )
 
 
-def _is_valid_checkpoint_dir(path: str | Path) -> bool:
-    """Return True if ``path`` looks like a complete, readable checkpoint directory."""
+def _is_valid_checkpoint_dir(
+    path: str | Path,
+    *,
+    allow_pickle: bool = False,
+    parse_legacy_pickle: bool = True,
+) -> bool:
+    """Return True if ``path`` looks like a complete, readable checkpoint directory.
+
+    When ``parse_legacy_pickle=False`` (used during structural staging recovery
+    and ``--fresh`` archival), legacy ``training_meta.pkl`` presence is checked
+    without unpickling so ``--fresh`` can archive legacy v1.x runs safely
+    without requiring ``--allow_pickle``.
+    """
     from wavedl.utils.checkpoint_io import (
         TRAINING_META_JSON,
         TRAINING_META_PKL,
@@ -1073,12 +1128,27 @@ def _is_valid_checkpoint_dir(path: str | Path) -> bool:
         return False
     if not any((target / fname).is_file() for fname in _CHECKPOINT_WEIGHT_FILES):
         return False
-    if (target / TRAINING_META_JSON).is_file() or (
-        target / TRAINING_META_PKL
-    ).is_file():
+    has_json = (target / TRAINING_META_JSON).is_file()
+    has_pkl = (target / TRAINING_META_PKL).is_file()
+    if has_json:
         try:
-            meta = load_training_meta(target)
+            meta = load_training_meta(target, allow_pickle=False)
             return isinstance(meta, dict)
+        except Exception:
+            return False
+    if has_pkl:
+        if not parse_legacy_pickle:
+            try:
+                return (target / TRAINING_META_PKL).stat().st_size > 0
+            except OSError:
+                return False
+        try:
+            meta = load_training_meta(target, allow_pickle=allow_pickle)
+            return isinstance(meta, dict)
+        except ValueError as exc:
+            if "--allow_pickle" in str(exc):
+                raise
+            return False
         except Exception:
             return False
     return True
@@ -1088,6 +1158,8 @@ def _recover_staged_checkpoint(
     output_dir: str,
     name: str = "best_checkpoint",
     logger: logging.Logger | None = None,
+    *,
+    allow_pickle: bool = False,
 ) -> bool:
     """Recover a checkpoint interrupted mid-replacement between backup and swap.
 
@@ -1101,7 +1173,9 @@ def _recover_staged_checkpoint(
     backup_dir = os.path.join(output_dir, f".{name}.prev")
 
     if not os.path.exists(ckpt_dir):
-        if _is_valid_checkpoint_dir(backup_dir):
+        if _is_valid_checkpoint_dir(
+            backup_dir, allow_pickle=allow_pickle, parse_legacy_pickle=False
+        ):
             os.replace(backup_dir, ckpt_dir)
             shutil.rmtree(staging_dir, ignore_errors=True)
             if logger is not None:
@@ -1113,12 +1187,16 @@ def _recover_staged_checkpoint(
             shutil.rmtree(staging_dir, ignore_errors=True)
         return False
 
-    if _is_valid_checkpoint_dir(ckpt_dir):
+    if _is_valid_checkpoint_dir(
+        ckpt_dir, allow_pickle=allow_pickle, parse_legacy_pickle=False
+    ):
         if os.path.exists(backup_dir):
             shutil.rmtree(backup_dir, ignore_errors=True)
         if os.path.exists(staging_dir):
             shutil.rmtree(staging_dir, ignore_errors=True)
-    elif _is_valid_checkpoint_dir(backup_dir):
+    elif _is_valid_checkpoint_dir(
+        backup_dir, allow_pickle=allow_pickle, parse_legacy_pickle=False
+    ):
         # Corrupt/empty primary directory while a valid backup exists
         shutil.rmtree(ckpt_dir, ignore_errors=True)
         os.replace(backup_dir, ckpt_dir)
@@ -1155,6 +1233,27 @@ def _publish_staged_checkpoint(
         shutil.rmtree(backup_dir, ignore_errors=True)
 
 
+def _broadcast_rank0_error(
+    error: BaseException | None, accelerator, context: str
+) -> None:
+    """Propagate a rank-0 exception across all DDP ranks before a barrier."""
+    num_processes = getattr(accelerator, "num_processes", 1)
+    if (
+        isinstance(num_processes, int)
+        and num_processes > 1
+        and dist.is_available()
+        and dist.is_initialized()
+    ):
+        err_sync = [f"{type(error).__name__}: {error}" if error is not None else None]
+        dist.broadcast_object_list(err_sync, src=0)
+        if err_sync[0] is not None:
+            if error is not None:
+                raise error
+            raise RuntimeError(f"Rank 0 failed while {context}: {err_sync[0]}")
+    elif error is not None:
+        raise error
+
+
 def _save_best_checkpoint(
     accelerator,
     model,
@@ -1174,20 +1273,34 @@ def _save_best_checkpoint(
     ckpt_dir = os.path.join(args.output_dir, "best_checkpoint")
     staging_dir = os.path.join(args.output_dir, ".best_checkpoint.staging")
     backup_dir = os.path.join(args.output_dir, ".best_checkpoint.prev")
+    allow_pickle = bool(getattr(args, "allow_pickle", False))
 
+    prep_error: BaseException | None = None
     if accelerator.is_main_process:
-        # Never discard a recoverable backup if best_checkpoint went missing mid-swap.
-        _recover_staged_checkpoint(args.output_dir, "best_checkpoint", logger)
-        shutil.rmtree(staging_dir, ignore_errors=True)
-        shutil.rmtree(backup_dir, ignore_errors=True)
+        try:
+            # Never discard a recoverable backup if best_checkpoint went missing mid-swap.
+            _recover_staged_checkpoint(
+                args.output_dir, "best_checkpoint", logger, allow_pickle=allow_pickle
+            )
+            shutil.rmtree(staging_dir, ignore_errors=True)
+            shutil.rmtree(backup_dir, ignore_errors=True)
+        except BaseException as exc:
+            prep_error = exc
+    _broadcast_rank0_error(prep_error, accelerator, "preparing best checkpoint staging")
     wait_for_everyone(accelerator)
 
     try:
         with suppress_accelerate_logging():
             accelerator.save_state(staging_dir, safe_serialization=False)
-        wait_for_everyone(accelerator)
-
+    except BaseException:
         if accelerator.is_main_process:
+            shutil.rmtree(staging_dir, ignore_errors=True)
+        raise
+    wait_for_everyone(accelerator)
+
+    save_error: BaseException | None = None
+    if accelerator.is_main_process:
+        try:
             os.makedirs(staging_dir, exist_ok=True)
             _remove_stale_safetensors(staging_dir)
             resolved_target_shape = (
@@ -1225,10 +1338,68 @@ def _save_best_checkpoint(
                 os.path.join(args.output_dir, "best_model_weights.pth"),
             )
             logger.info(f"   💾 Best model saved (val_loss: {best_val_loss:.6f})")
+        except BaseException as exc:
+            shutil.rmtree(staging_dir, ignore_errors=True)
+            save_error = exc
+    _broadcast_rank0_error(save_error, accelerator, "saving best checkpoint")
+    wait_for_everyone(accelerator)
+
+
+def _save_periodic_checkpoint(
+    accelerator,
+    args,
+    ckpt_name: str,
+    meta_payload: dict[str, Any],
+    scaler,
+    logger,
+) -> None:
+    """Save a periodic epoch checkpoint atomically via a staging directory."""
+    from wavedl.utils.checkpoint_io import copy_or_save_scaler, save_training_meta
+
+    ckpt_dir = os.path.join(args.output_dir, ckpt_name)
+    staging_dir = os.path.join(args.output_dir, f".{ckpt_name}.staging")
+    backup_dir = os.path.join(args.output_dir, f".{ckpt_name}.prev")
+    allow_pickle = bool(getattr(args, "allow_pickle", False))
+
+    prep_error: BaseException | None = None
+    if accelerator.is_main_process:
+        try:
+            _recover_staged_checkpoint(
+                args.output_dir, ckpt_name, logger, allow_pickle=allow_pickle
+            )
+            shutil.rmtree(staging_dir, ignore_errors=True)
+            shutil.rmtree(backup_dir, ignore_errors=True)
+        except BaseException as exc:
+            prep_error = exc
+    _broadcast_rank0_error(
+        prep_error, accelerator, f"preparing periodic checkpoint {ckpt_name}"
+    )
+    wait_for_everyone(accelerator)
+
+    try:
+        with suppress_accelerate_logging():
+            accelerator.save_state(staging_dir, safe_serialization=False)
     except BaseException:
         if accelerator.is_main_process:
             shutil.rmtree(staging_dir, ignore_errors=True)
         raise
+    wait_for_everyone(accelerator)
+
+    save_error: BaseException | None = None
+    if accelerator.is_main_process:
+        try:
+            os.makedirs(staging_dir, exist_ok=True)
+            _remove_stale_safetensors(staging_dir)
+            save_training_meta(meta_payload, staging_dir)
+            copy_or_save_scaler(args.output_dir, staging_dir, scaler)
+            _publish_staged_checkpoint(staging_dir, ckpt_dir, backup_dir)
+            logger.info(f"   📁 Periodic checkpoint: {ckpt_name}")
+        except BaseException as exc:
+            shutil.rmtree(staging_dir, ignore_errors=True)
+            save_error = exc
+    _broadcast_rank0_error(
+        save_error, accelerator, f"saving periodic checkpoint {ckpt_name}"
+    )
     wait_for_everyone(accelerator)
 
 
@@ -1369,7 +1540,10 @@ def train_single_trial(
         )
 
         # Create a dummy logger
-        class DummyLogger:
+        class DummyLogger(logging.Logger):
+            def __init__(self) -> None:
+                super().__init__("DummyLogger")
+
             def debug(self, msg, *args, **kwargs):
                 pass
 
@@ -1400,6 +1574,8 @@ def train_single_trial(
         import gc
 
         train_dl = val_dl = model = optimizer = scheduler = criterion = None
+        validation_criterion = x = y = pred = loss = None
+        train_loss_sum = val_loss_sum = None
         try:
             train_dl, val_dl, target_scaler, in_shape, out_dim = prepare_data(
                 args, DummyLogger(), DummyAccelerator(), cache_dir=tmpdir
@@ -1593,7 +1769,26 @@ def train_single_trial(
                 "pruned": False,
             }
         finally:
-            del model, optimizer, scheduler, criterion, train_dl, val_dl
+            for _dl in (train_dl, val_dl):
+                _ds = getattr(_dl, "dataset", None)
+                if _ds is not None and hasattr(_ds, "close"):
+                    with contextlib.suppress(Exception):
+                        _ds.close()
+            del (
+                model,
+                optimizer,
+                scheduler,
+                criterion,
+                validation_criterion,
+                train_dl,
+                val_dl,
+                x,
+                y,
+                pred,
+                loss,
+                train_loss_sum,
+                val_loss_sum,
+            )
             gc.collect()
             if torch.cuda.is_available():
                 torch.cuda.empty_cache()
@@ -1723,8 +1918,6 @@ def main():
                 "Cross-validation does not support gradient accumulation. "
                 "Use --grad_accum_steps 1 or standard training."
             )
-        if args.compile:
-            print("⚠️  Note: --compile is ignored during cross-validation.")
         if args.wandb:
             print("⚠️  Note: --wandb is ignored during cross-validation.")
         set_seed(args.seed)
@@ -1747,19 +1940,28 @@ def main():
         # Use memory-mapped loading when available (now returns LazyDataHandle for all formats)
         _cv_handle = None
         if hasattr(source, "load_mmap"):
-            _cv_handle = source.load_mmap(args.data_path)
+            if data_format == "npz":
+                _cv_handle = source.load_mmap(args.data_path, keep_sparse=True)
+            else:
+                _cv_handle = source.load_mmap(args.data_path)
             X, y = _cv_handle.inputs, _cv_handle.outputs
         else:
             X, y = source.load(args.data_path)
 
+        cv_interrupted = False
         try:
-            # Handle sparse matrices (must materialize for CV shuffling)
+            # Keep object arrays of per-sample sparse matrices lazy so CV does
+            # not blow up RAM (e.g., 131k x 500x500 int64 = 262 GB).
             from scipy.sparse import issparse
 
+            is_sparse_seq = (
+                isinstance(X, np.ndarray)
+                and X.dtype == object
+                and len(X) > 0
+                and hasattr(X[0], "toarray")
+            )
             if issparse(X):
                 X = X.toarray()
-            elif hasattr(X, "__getitem__") and len(X) > 0 and hasattr(X[0], "toarray"):
-                X = np.stack([x.toarray() for x in X])
 
             # Normalize MATLAB v7.3 (1, N) row-vector targets to (N, 1)
             if data_format == "mat" and getattr(y, "ndim", 0) == 2:
@@ -1776,7 +1978,7 @@ def main():
 
             # Validate and determine input shape (consistent with prepare_data)
             # Check for ambiguous shapes that could be multi-channel or shallow 3D volume
-            sample_shape = X.shape[1:]  # Per-sample shape
+            sample_shape = tuple(X[0].shape) if is_sparse_seq else X.shape[1:]
 
             # Same heuristic as prepare_data: detect ambiguous 3D shapes
             is_ambiguous_shape = (
@@ -1799,8 +2001,17 @@ def main():
             # in_shape = spatial dimensions for model registry (channel added during training)
             in_shape = sample_shape
 
+            if args.compile:
+                cv_fold_env = os.environ.get("WAVEDL_CV_FOLD", "").strip()
+                tag = (
+                    f"cv_fold_{cv_fold_env}_pid_{os.getpid()}"
+                    if cv_fold_env
+                    else f"cv_pid_{os.getpid()}"
+                )
+                _setup_per_rank_compile_cache(extra_tag=tag)
+
             # Run cross-validation
-            run_cross_validation(
+            cv_results = run_cross_validation(
                 X=X,
                 y=y,
                 model_name=args.model,
@@ -1841,6 +2052,11 @@ def main():
                 milestones=parsed_milestones,
                 warmup_epochs=args.warmup_epochs,
                 precision=args.precision,
+                compile_model=args.compile,
+                fresh=args.fresh,
+            )
+            cv_interrupted = bool(
+                isinstance(cv_results, dict) and cv_results.get("_interrupted")
             )
         finally:
             # Clean up file handle if HDF5/MAT
@@ -1849,6 +2065,8 @@ def main():
                     _cv_handle.close()
                 except Exception as e:
                     logging.debug(f"Failed to close CV data handle: {e}")
+        if cv_interrupted:
+            sys.exit(75)
         return
 
     # ==========================================================================
@@ -1871,10 +2089,26 @@ def main():
         )
         args.precision = "fp16"
 
+    is_cpu_run = os.environ.get("ACCELERATE_USE_CPU", "").lower() in (
+        "1",
+        "true",
+        "yes",
+    ) or (
+        not torch.cuda.is_available()
+        and not (hasattr(torch.backends, "mps") and torch.backends.mps.is_available())
+    )
+    has_mpi_env = any(
+        os.environ.get(var) for var in ("OMPI_COMM_WORLD_SIZE", "PMI_SIZE", "PMIX_RANK")
+    )
+    accel_kwargs: dict[str, Any] = {}
+    if is_cpu_run and "RANK" in os.environ and not has_mpi_env:
+        accel_kwargs["kwargs_handlers"] = [InitProcessGroupKwargs(backend="gloo")]
+
     accelerator = Accelerator(
         mixed_precision=args.precision,
         gradient_accumulation_steps=args.grad_accum_steps,
         log_with="wandb" if args.wandb and WANDB_AVAILABLE else None,
+        **accel_kwargs,
     )
     try:
         _run_training(args, accelerator)
@@ -1989,25 +2223,55 @@ def _run_training(args, accelerator):
 
     # Recover any checkpoint interrupted mid-replacement before --fresh archiving
     # or auto-resume discovery so a valid backup is never ignored or deleted.
+    allow_pickle = bool(getattr(args, "allow_pickle", False))
+    recovery_error: BaseException | None = None
     if accelerator.is_main_process:
-        _recover_staged_checkpoint(args.output_dir, "best_checkpoint", logger)
-        _recover_staged_checkpoint(args.output_dir, "interrupted_checkpoint", logger)
-        if args.resume and not os.path.isdir(args.resume):
-            resume_norm = os.path.normpath(args.resume)
-            resume_base = os.path.basename(resume_norm)
-            if resume_base in ("best_checkpoint", "interrupted_checkpoint"):
-                _recover_staged_checkpoint(
-                    os.path.dirname(os.path.abspath(resume_norm)),
-                    resume_base,
-                    logger,
-                )
+        try:
+            _recover_staged_checkpoint(
+                args.output_dir, "best_checkpoint", logger, allow_pickle=allow_pickle
+            )
+            _recover_staged_checkpoint(
+                args.output_dir,
+                "interrupted_checkpoint",
+                logger,
+                allow_pickle=allow_pickle,
+            )
+            for entry in os.listdir(args.output_dir):
+                if entry.startswith(".epoch_") and entry.endswith(
+                    ("_checkpoint.prev", "_checkpoint.staging")
+                ):
+                    base_name = entry[1:].rsplit(".", 1)[0]
+                    _recover_staged_checkpoint(
+                        args.output_dir, base_name, logger, allow_pickle=allow_pickle
+                    )
+            if args.resume and not os.path.isdir(args.resume):
+                resume_norm = os.path.normpath(args.resume)
+                resume_base = os.path.basename(resume_norm)
+                if resume_base in ("best_checkpoint", "interrupted_checkpoint") or (
+                    resume_base.startswith("epoch_")
+                    and resume_base.endswith("_checkpoint")
+                ):
+                    _recover_staged_checkpoint(
+                        os.path.dirname(os.path.abspath(resume_norm)),
+                        resume_base,
+                        logger,
+                        allow_pickle=allow_pickle,
+                    )
+        except BaseException as exc:
+            recovery_error = exc
+    _broadcast_rank0_error(recovery_error, accelerator, "recovering staged checkpoints")
     wait_for_everyone(accelerator)
 
     if args.fresh:
+        fresh_error: BaseException | None = None
         if accelerator.is_main_process:
-            archived = _archive_previous_run(args.output_dir)
-            if archived is not None:
-                logger.info(f"Archived previous run to: {archived}")
+            try:
+                archived = _archive_previous_run(args.output_dir)
+                if archived is not None:
+                    logger.info(f"Archived previous run to: {archived}")
+            except BaseException as exc:
+                fresh_error = exc
+        _broadcast_rank0_error(fresh_error, accelerator, "archiving previous run")
         wait_for_everyone(accelerator)
 
     def _safe_read_ckpt_epoch(ckpt_path: str) -> int | None:
@@ -2017,22 +2281,29 @@ def _run_training(args, accelerator):
             load_training_meta,
         )
 
+        if not _is_valid_checkpoint_dir(ckpt_path, allow_pickle=allow_pickle):
+            return None
         has_meta = os.path.isfile(
             os.path.join(ckpt_path, TRAINING_META_JSON)
         ) or os.path.isfile(os.path.join(ckpt_path, TRAINING_META_PKL))
         if not has_meta:
-            return 0 if os.path.isdir(ckpt_path) else None
+            return 0
         try:
-            meta_obj = load_training_meta(ckpt_path)
+            meta_obj = load_training_meta(ckpt_path, allow_pickle=allow_pickle)
             if isinstance(meta_obj, dict):
                 return int(meta_obj.get("epoch", 0))
+        except ValueError as exc:
+            if "--allow_pickle" in str(exc):
+                raise
+            logger.warning(
+                f"⚠️  Skipping corrupt checkpoint metadata in {ckpt_path}: {exc}"
+            )
         except (
             OSError,
             EOFError,
             json.JSONDecodeError,
             pickle.UnpicklingError,
             TypeError,
-            ValueError,
         ) as exc:
             logger.warning(
                 f"⚠️  Skipping corrupt checkpoint metadata in {ckpt_path}: {exc}"
@@ -2044,52 +2315,74 @@ def _run_training(args, accelerator):
     # so a stale older interrupted_checkpoint never rewinds a newer run.
     # Evaluate on rank 0 and broadcast to prevent DDP divergence under NFS cache lag.
     training_already_complete = False
+    resume_discovery_error: BaseException | None = None
     if not args.fresh and args.resume is None and accelerator.is_main_process:
-        if os.path.exists(complete_flag_path):
-            training_already_complete = True
-            logger.info(
-                "✅ Training already completed (early stopping). Use --fresh to retrain."
-            )
-        else:
-            latest_ckpt = None
-            latest_epoch = -1
-
-            if os.path.isdir(best_ckpt_path):
-                ep = _safe_read_ckpt_epoch(best_ckpt_path)
-                if ep is not None and ep > latest_epoch:
-                    latest_epoch = ep
-                    latest_ckpt = best_ckpt_path
-
-            for entry in os.listdir(args.output_dir):
-                if not entry.startswith("epoch_") or not entry.endswith("_checkpoint"):
-                    continue
-                ckpt_candidate = os.path.join(args.output_dir, entry)
-                if not os.path.isdir(ckpt_candidate):
-                    continue
-                ep = _safe_read_ckpt_epoch(ckpt_candidate)
-                if ep is not None and ep > latest_epoch:
-                    latest_epoch = ep
-                    latest_ckpt = ckpt_candidate
-
-            if os.path.isdir(interrupted_ckpt_path):
-                interrupted_ep = _safe_read_ckpt_epoch(interrupted_ckpt_path)
-                if interrupted_ep is not None and interrupted_ep >= latest_epoch:
-                    latest_epoch = interrupted_ep
-                    latest_ckpt = interrupted_ckpt_path
-                elif interrupted_ep is not None:
-                    logger.warning(
-                        f"⚠️  Ignoring stale interrupted checkpoint (epoch {interrupted_ep}) "
-                        f"in favor of newer checkpoint at epoch {latest_epoch}."
-                    )
-
-            if latest_ckpt is not None:
-                args.resume = latest_ckpt
-                label = (
-                    "interrupted checkpoint"
-                    if latest_ckpt == interrupted_ckpt_path
-                    else f"latest checkpoint (epoch {latest_epoch})"
+        try:
+            if os.path.exists(complete_flag_path):
+                training_already_complete = True
+                logger.info(
+                    "✅ Training already completed (early stopping). Use --fresh to retrain."
                 )
-                logger.info(f"🔄 Auto-resuming from {label}: {latest_ckpt}")
+            else:
+                latest_ckpt = None
+                latest_epoch = -1
+
+                if os.path.isdir(best_ckpt_path):
+                    ep = _safe_read_ckpt_epoch(best_ckpt_path)
+                    if ep is not None and ep > latest_epoch:
+                        latest_epoch = ep
+                        latest_ckpt = best_ckpt_path
+
+                for entry in os.listdir(args.output_dir):
+                    if not entry.startswith("epoch_") or not entry.endswith(
+                        "_checkpoint"
+                    ):
+                        continue
+                    ckpt_candidate = os.path.join(args.output_dir, entry)
+                    if not os.path.isdir(ckpt_candidate):
+                        continue
+                    ep = _safe_read_ckpt_epoch(ckpt_candidate)
+                    if ep is not None and ep > latest_epoch:
+                        latest_epoch = ep
+                        latest_ckpt = ckpt_candidate
+
+                if os.path.isdir(interrupted_ckpt_path):
+                    interrupted_ep = _safe_read_ckpt_epoch(interrupted_ckpt_path)
+                    if interrupted_ep is not None:
+                        if not is_epoch_based(args.scheduler):
+                            if latest_ckpt is not None:
+                                logger.warning(
+                                    f"⚠️  Ignoring emergency checkpoint (epoch {interrupted_ep}) "
+                                    f"for per-batch scheduler '{args.scheduler}' in favor of "
+                                    f"epoch-boundary checkpoint at epoch {latest_epoch}."
+                                )
+                            else:
+                                # Preserve explicit error in _validate_emergency_resume when
+                                # no epoch-boundary checkpoint exists.
+                                latest_epoch = interrupted_ep
+                                latest_ckpt = interrupted_ckpt_path
+                        elif interrupted_ep > latest_epoch:
+                            latest_epoch = interrupted_ep
+                            latest_ckpt = interrupted_ckpt_path
+                        else:
+                            logger.warning(
+                                f"⚠️  Ignoring emergency checkpoint (epoch {interrupted_ep}) "
+                                f"in favor of exact epoch-boundary checkpoint at epoch {latest_epoch}."
+                            )
+
+                if latest_ckpt is not None:
+                    args.resume = latest_ckpt
+                    label = (
+                        "interrupted checkpoint"
+                        if latest_ckpt == interrupted_ckpt_path
+                        else f"latest checkpoint (epoch {latest_epoch})"
+                    )
+                    logger.info(f"🔄 Auto-resuming from {label}: {latest_ckpt}")
+        except BaseException as exc:
+            resume_discovery_error = exc
+    _broadcast_rank0_error(
+        resume_discovery_error, accelerator, "discovering checkpoint for auto-resume"
+    )
 
     if accelerator.num_processes > 1 and dist.is_available() and dist.is_initialized():
         resume_sync = [training_already_complete, args.resume]
@@ -2130,7 +2423,9 @@ def _run_training(args, accelerator):
                 "partial gradients, RNG state, and AMP scaler state are not restored. "
                 "Use an epoch-boundary checkpoint for reproducible continuation."
             )
-        resume_scaler, _ = load_scaler(args.resume, fallback_parent=True)
+        resume_scaler, _ = load_scaler(
+            args.resume, fallback_parent=True, allow_pickle=allow_pickle
+        )
         if resume_scaler is None:
             logger.warning(
                 "Checkpoint scaler not found; normalization compatibility cannot "
@@ -2337,6 +2632,12 @@ def _run_training(args, accelerator):
         model, optimizer, train_dl, val_dl = accelerator.prepare(
             model, optimizer, train_dl, val_dl
         )
+        if len(train_dl) == 0:
+            raise ValueError(
+                f"Training DataLoader produced 0 batches per rank "
+                f"(batch_size={args.batch_size}, num_processes={accelerator.num_processes}). "
+                "Reduce --batch_size or --num_gpus, or provide more training samples."
+            )
 
         # Now create scheduler with the CORRECT sharded steps_per_epoch
         steps_per_epoch = math.ceil(len(train_dl) / args.grad_accum_steps)
@@ -2380,6 +2681,12 @@ def _run_training(args, accelerator):
         model, optimizer, train_dl, val_dl = accelerator.prepare(
             model, optimizer, train_dl, val_dl
         )
+        if len(train_dl) == 0:
+            raise ValueError(
+                f"Training DataLoader produced 0 batches per rank "
+                f"(batch_size={args.batch_size}, num_processes={accelerator.num_processes}). "
+                "Reduce --batch_size or --num_gpus, or provide more training samples."
+            )
         # Register scheduler for checkpointing so state is saved/loaded on resume
         accelerator.register_for_checkpointing(scheduler)
 
@@ -2387,7 +2694,7 @@ def _run_training(args, accelerator):
         if os.path.exists(args.resume):
             logger.info(f"🔄 Loading checkpoint from: {args.resume}")
 
-            resume_meta = load_training_meta(args.resume)
+            resume_meta = load_training_meta(args.resume, allow_pickle=allow_pickle)
             if resume_meta is not None:
                 # Recompute fingerprints under the checkpoint's hash mode if
                 # different from current --cache_validate so comparison is apples-to-apples.
@@ -2514,7 +2821,7 @@ def _run_training(args, accelerator):
                         if os.path.isfile(sched_path):
                             scheduler.load_state_dict(
                                 torch.load(
-                                    sched_path, map_location="cpu", weights_only=False
+                                    sched_path, map_location="cpu", weights_only=True
                                 )
                             )
                             break
@@ -2556,13 +2863,23 @@ def _run_training(args, accelerator):
                         "or use --fresh to start a new schedule."
                     )
 
-            # Restore history, truncating to start_epoch to avoid duplicate
-            # rows for epochs that will be re-run from the best checkpoint.
+            # Restore history, filtering to epochs <= start_epoch to avoid
+            # duplicate rows (including across cross-directory resumes).
             history_path = os.path.join(args.output_dir, "training_history.csv")
             if os.path.exists(history_path):
-                full_history = pd.read_csv(history_path).to_dict("records")
-                history = full_history[:start_epoch]
-                if len(full_history) > start_epoch:
+                try:
+                    full_history = pd.read_csv(history_path).to_dict("records")
+                except pd.errors.EmptyDataError:
+                    full_history = []
+                if full_history and "epoch" in full_history[0]:
+                    history = [
+                        row
+                        for row in full_history
+                        if int(row.get("epoch", 0)) <= start_epoch
+                    ]
+                else:
+                    history = full_history[:start_epoch]
+                if len(full_history) > len(history):
                     logger.info(
                         f"   ✅ Loaded {len(history)} of {len(full_history)} history "
                         f"epochs (truncated to checkpoint epoch {start_epoch})"
@@ -2602,13 +2919,20 @@ def _run_training(args, accelerator):
     # a valid value, even if KeyboardInterrupt/SIGTERM fires before the loop starts.
     epoch = start_epoch
 
-    # Handle HPC preemption (SIGTERM) via the same graceful emergency-checkpoint path
-    def _handle_sigterm(signum, _frame):
-        raise KeyboardInterrupt("Received SIGTERM")
+    # Handle HPC preemption (SIGTERM) and Windows CTRL_BREAK (SIGBREAK) via the
+    # same graceful emergency-checkpoint path.
+    def _handle_stop_signal(signum, _frame):
+        raise KeyboardInterrupt(f"Received signal {signum}")
 
-    prev_sigterm_handler = None
-    if threading.current_thread() is threading.main_thread():
-        prev_sigterm_handler = signal.signal(signal.SIGTERM, _handle_sigterm)
+    in_main_thread = threading.current_thread() is threading.main_thread()
+    prev_sigterm_handler = (
+        signal.signal(signal.SIGTERM, _handle_stop_signal) if in_main_thread else None
+    )
+    prev_sigbreak_handler = (
+        signal.signal(signal.SIGBREAK, _handle_stop_signal)
+        if in_main_thread and hasattr(signal, "SIGBREAK")
+        else None
+    )
 
     try:
         if training_already_complete:
@@ -2679,15 +3003,13 @@ def _run_training(args, accelerator):
 
                     skip_nonfinite_step = False
                     if accelerator.sync_gradients:
-                        already_unscaled = _finalize_accumulation_window(
+                        already_unscaled = _rescale_accumulation_window(
                             model,
                             accumulated_samples,
-                            window_nonfinite,
                             args.batch_size,
                             accelerator,
                         )
                         accumulated_samples = 0
-                        window_nonfinite = torch.zeros_like(window_nonfinite)
                         if args.grad_clip > 0:
                             if already_unscaled:
                                 grad_norm = torch.nn.utils.clip_grad_norm_(
@@ -2706,34 +3028,76 @@ def _run_training(args, accelerator):
                             grad_norm = (
                                 torch.nn.utils.get_total_norm(grads) if grads else None
                             )
-                        if grad_norm is not None:
-                            is_finite_gn = torch.isfinite(grad_norm)
-                            # Under BF16/FP32 (no GradScaler), guard against non-finite
-                            # backward gradients poisoning weights across ranks.
-                            if getattr(accelerator, "scaler", None) is None:
-                                nonfinite_flag = (~is_finite_gn).to(torch.int32)
-                                if accelerator.num_processes > 1:
-                                    nonfinite_flag = sync_tensor(
-                                        nonfinite_flag, accelerator, reduction="max"
-                                    )
-                                if int(nonfinite_flag.item()) > 0:
-                                    skip_nonfinite_step = True
-                                    if accelerator.is_main_process:
-                                        logger.warning(
-                                            "⚠️  Skipping optimizer step due to non-finite gradient norm."
-                                        )
-                            if not skip_nonfinite_step:
-                                safe_gn = torch.where(
-                                    is_finite_gn,
-                                    grad_norm.detach().to(acc_dtype),
-                                    torch.zeros(
-                                        (),
-                                        device=accelerator.device,
-                                        dtype=acc_dtype,
-                                    ),
+
+                        is_finite_gn = (
+                            torch.isfinite(grad_norm)
+                            if grad_norm is not None
+                            else torch.ones(
+                                (), dtype=torch.bool, device=accelerator.device
+                            )
+                        )
+                        grad_scaler = getattr(accelerator, "scaler", None)
+                        need_grad_guard = (
+                            grad_scaler is None or already_unscaled
+                        ) and grad_norm is not None
+
+                        # Single fused host sync (and at most one DDP collective)
+                        # per optimizer update for loss and gradient finiteness.
+                        if need_grad_guard:
+                            step_flags = torch.stack(
+                                [
+                                    window_nonfinite.to(dtype=torch.int32),
+                                    (~is_finite_gn).to(dtype=torch.int32),
+                                ]
+                            )
+                            if accelerator.num_processes > 1:
+                                step_flags = accelerator.reduce(
+                                    step_flags, reduction="sum"
                                 )
-                                grad_norm_sum += safe_gn
-                                grad_norm_count += is_finite_gn.to(acc_dtype)
+                            loss_nf_count, grad_nf_count = step_flags.tolist()
+                        else:
+                            loss_flag = window_nonfinite.to(dtype=torch.int32)
+                            if accelerator.num_processes > 1:
+                                loss_flag = accelerator.reduce(
+                                    loss_flag, reduction="sum"
+                                )
+                            loss_nf_count = int(loss_flag.item())
+                            grad_nf_count = 0
+                        window_nonfinite = torch.zeros_like(window_nonfinite)
+
+                        if loss_nf_count > 0:
+                            raise FloatingPointError(
+                                "Training loss is non-finite; training aborted."
+                            )
+                        if grad_nf_count > 0:
+                            skip_nonfinite_step = True
+                            if grad_scaler is not None:
+                                # Partial-window FP16 rescaling after unscale_()
+                                # can overflow without tripping cached found_inf;
+                                # skip optimizer.step(), back off scale, and reset state.
+                                grad_scaler.update(
+                                    max(
+                                        1.0,
+                                        grad_scaler.get_scale()
+                                        * grad_scaler.get_backoff_factor(),
+                                    )
+                                )
+                            if accelerator.is_main_process:
+                                logger.warning(
+                                    "⚠️  Skipping optimizer step due to non-finite gradient norm."
+                                )
+                        elif grad_norm is not None:
+                            safe_gn = torch.where(
+                                is_finite_gn,
+                                grad_norm.detach().to(acc_dtype),
+                                torch.zeros(
+                                    (),
+                                    device=accelerator.device,
+                                    dtype=acc_dtype,
+                                ),
+                            )
+                            grad_norm_sum += safe_gn
+                            grad_norm_count += is_finite_gn.to(acc_dtype)
 
                     if not skip_nonfinite_step:
                         optimizer.step()
@@ -2885,11 +3249,16 @@ def _run_training(args, accelerator):
             if accelerator.is_main_process:
                 if not is_field_output:
                     # Scientific vector metrics; gathered tensors have already
-                    # had DDP padding removed by Accelerate.
+                    # had DDP padding removed by Accelerate. Compute in float64
+                    # to avoid float32 squaring overflow in r2_score.
                     y_pred = gathered_preds.float().numpy()
                     y_true = gathered_targets.float().numpy()
-                    metric_pred = flatten_targets_by_channel(y_pred)
-                    metric_true = flatten_targets_by_channel(y_true)
+                    metric_pred = flatten_targets_by_channel(y_pred).astype(
+                        np.float64, copy=False
+                    )
+                    metric_true = flatten_targets_by_channel(y_true).astype(
+                        np.float64, copy=False
+                    )
                     if len(metric_true) >= 2:
                         r2 = r2_score(metric_true, metric_pred)
                         pcc = calc_pearson(metric_true, metric_pred)
@@ -2925,36 +3294,53 @@ def _run_training(args, accelerator):
                 param_str = " | ".join([f"{m:<8.4f}" for m in avg_mae_per_param])
                 logger.info(f"{base_str} | {param_str}")
 
-                # WandB logging
+                # WandB logging (guarded so rank-0 plotting/network failures
+                # never deadlock peer ranks waiting on collectives below).
                 if args.wandb and WANDB_AVAILABLE:
-                    log_dict = {
-                        "main/train_loss": avg_train_loss,
-                        "main/val_loss": avg_val_loss,
-                        "metrics/r2_score": r2,
-                        "metrics/pearson_corr": pcc,
-                        "metrics/mae_avg": avg_mae,
-                        "system/grad_norm": avg_grad_norm,
-                        "hyper/lr": current_lr,
-                    }
-                    for i, mae in enumerate(avg_mae_per_param):
-                        log_dict[f"mae_detailed/P{i}"] = mae
+                    try:
+                        log_dict = {
+                            "main/train_loss": avg_train_loss,
+                            "main/val_loss": avg_val_loss,
+                            "metrics/r2_score": r2,
+                            "metrics/pearson_corr": pcc,
+                            "metrics/mae_avg": avg_mae,
+                            "system/grad_norm": avg_grad_norm,
+                            "hyper/lr": current_lr,
+                        }
+                        for i, mae in enumerate(avg_mae_per_param):
+                            log_dict[f"mae_detailed/P{i}"] = mae
 
-                    # Periodic scatter plots (epoch+1 to match the displayed/logged
-                    # 1-indexed epoch numbering used everywhere else in the loop)
-                    if ((epoch + 1) % WANDB_SCATTER_INTERVAL == 0) or (
-                        avg_val_loss < best_val_loss
-                    ):
-                        real_true = scaler.inverse_transform(y_true)
-                        real_pred = scaler.inverse_transform(y_pred)
-                        real_true = flatten_targets_by_channel(real_true)
-                        real_pred = flatten_targets_by_channel(real_pred)
-                        fig = plot_scientific_scatter(real_true, real_pred)
-                        try:
-                            log_dict["plots/scatter_analysis"] = wandb.Image(fig)
-                        finally:
-                            plt.close(fig)
+                        # Periodic scatter plots (epoch+1 to match the displayed/logged
+                        # 1-indexed epoch numbering used everywhere else in the loop)
+                        if ((epoch + 1) % WANDB_SCATTER_INTERVAL == 0) or (
+                            avg_val_loss < best_val_loss
+                        ):
+                            try:
+                                real_true = scaler.inverse_transform(
+                                    np.asarray(y_true, dtype=np.float64)
+                                )
+                                real_pred = scaler.inverse_transform(
+                                    np.asarray(y_pred, dtype=np.float64)
+                                )
+                                real_true = flatten_targets_by_channel(real_true)
+                                real_pred = flatten_targets_by_channel(real_pred)
+                                fig = plot_scientific_scatter(real_true, real_pred)
+                                try:
+                                    log_dict["plots/scatter_analysis"] = wandb.Image(
+                                        fig
+                                    )
+                                finally:
+                                    plt.close(fig)
+                            except Exception as plot_err:
+                                logger.warning(
+                                    f"⚠️  Skipping WandB scatter plot at epoch {epoch + 1}: {plot_err}"
+                                )
 
-                    accelerator.log(log_dict)
+                        accelerator.log(log_dict)
+                    except Exception as wandb_err:
+                        logger.warning(
+                            f"⚠️  WandB logging failed at epoch {epoch + 1}: {wandb_err}"
+                        )
 
             # Checkpoints describe the start of the next epoch, including its LR.
             # Each rank owns a separate scheduler and receives the same metric.
@@ -3011,40 +3397,38 @@ def _run_training(args, accelerator):
                 if accelerator.is_main_process:
                     patience_ctr += 1
 
-            # Periodic checkpoint (all ranks participate in save_state)
+            # Periodic checkpoint (all ranks participate in atomic staged save)
             periodic_checkpoint_needed = (
                 args.save_every > 0 and (epoch + 1) % args.save_every == 0
             )
             if periodic_checkpoint_needed:
                 ckpt_name = f"epoch_{epoch + 1}_checkpoint"
-                ckpt_dir = os.path.join(args.output_dir, ckpt_name)
-                with suppress_accelerate_logging():
-                    accelerator.save_state(ckpt_dir, safe_serialization=False)
+                periodic_meta = {
+                    "epoch": epoch + 1,
+                    "best_val_loss": best_val_loss,
+                    "patience_ctr": patience_ctr,
+                    # Model info for auto-detection during inference
+                    "model_name": args.model,
+                    "in_shape": in_shape,
+                    "in_channels": vars(args).get("in_channels", 1),
+                    "preprocessing": vars(args).get("preprocessing", {}),
+                    "model_kwargs": vars(args).get("model_kwargs", {}),
+                    "scheduler": args.scheduler,
+                    "optimizer": args.optimizer,
+                    "out_dim": out_dim,
+                    "target_shape": target_shape,
+                    **checkpoint_extra_meta,
+                }
+                _save_periodic_checkpoint(
+                    accelerator=accelerator,
+                    args=args,
+                    ckpt_name=ckpt_name,
+                    meta_payload=periodic_meta,
+                    scaler=scaler,
+                    logger=logger,
+                )
 
                 if accelerator.is_main_process:
-                    _remove_stale_safetensors(ckpt_dir)
-                    save_training_meta(
-                        {
-                            "epoch": epoch + 1,
-                            "best_val_loss": best_val_loss,
-                            "patience_ctr": patience_ctr,
-                            # Model info for auto-detection during inference
-                            "model_name": args.model,
-                            "in_shape": in_shape,
-                            "in_channels": vars(args).get("in_channels", 1),
-                            "preprocessing": vars(args).get("preprocessing", {}),
-                            "model_kwargs": vars(args).get("model_kwargs", {}),
-                            "scheduler": args.scheduler,
-                            "optimizer": args.optimizer,
-                            "out_dim": out_dim,
-                            "target_shape": target_shape,
-                            **checkpoint_extra_meta,
-                        },
-                        ckpt_dir,
-                    )
-                    save_scaler(scaler, ckpt_dir)
-                    logger.info(f"   📁 Periodic checkpoint: {ckpt_name}")
-
                     # Deferred cleanup (same as best checkpoint path above)
                     if _cleanup_interrupted_pending:
                         shutil.rmtree(interrupted_ckpt_path, ignore_errors=True)
@@ -3084,9 +3468,21 @@ def _run_training(args, accelerator):
                 args.output_dir, ".interrupted_checkpoint.staging"
             )
             backup_ckpt = os.path.join(args.output_dir, ".interrupted_checkpoint.prev")
+            saved_handlers: list[tuple[int, Any]] = []
+            if threading.current_thread() is threading.main_thread():
+                for sig_name in ("SIGINT", "SIGTERM", "SIGBREAK"):
+                    sig_num = getattr(signal, sig_name, None)
+                    if sig_num is not None:
+                        with contextlib.suppress(OSError, ValueError):
+                            saved_handlers.append(
+                                (sig_num, signal.signal(sig_num, signal.SIG_IGN))
+                            )
             try:
                 _recover_staged_checkpoint(
-                    args.output_dir, "interrupted_checkpoint", logger
+                    args.output_dir,
+                    "interrupted_checkpoint",
+                    logger,
+                    allow_pickle=allow_pickle,
                 )
                 shutil.rmtree(staging_ckpt, ignore_errors=True)
                 shutil.rmtree(backup_ckpt, ignore_errors=True)
@@ -3138,9 +3534,13 @@ def _run_training(args, accelerator):
                         f"Emergency recovery will replay epoch {epoch + 1}; "
                         "it is not an exact continuation."
                     )
-            except Exception as save_err:
+            except BaseException as save_err:
                 shutil.rmtree(staging_ckpt, ignore_errors=True)
                 logger.error(f"Failed to save emergency checkpoint: {save_err}")
+            finally:
+                for sig_num, old_handler in saved_handlers:
+                    with contextlib.suppress(OSError, ValueError):
+                        signal.signal(sig_num, old_handler)
         raise
 
     except Exception as e:
@@ -3159,6 +3559,8 @@ def _run_training(args, accelerator):
     finally:
         if prev_sigterm_handler is not None:
             signal.signal(signal.SIGTERM, prev_sigterm_handler)
+        if prev_sigbreak_handler is not None and hasattr(signal, "SIGBREAK"):
+            signal.signal(signal.SIGBREAK, prev_sigbreak_handler)
 
         # Final atomic CSV write — guarded so I/O failures never mask exceptions
         # or prevent rank 0 from reaching wait_for_everyone below.

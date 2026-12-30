@@ -82,11 +82,9 @@ class TestExpressionConstraint:
             ExpressionConstraint("eval(y0)")
 
     def test_unknown_variable_raises(self):
-        """Unknown variables should raise ValueError."""
-        constraint = ExpressionConstraint("unknown_var")
-        pred = torch.tensor([[1.0]])
+        """Unknown variables should raise ValueError at construction time."""
         with pytest.raises(ValueError, match="Unknown variable"):
-            constraint(pred)
+            ExpressionConstraint("unknown_var")
 
     def test_output_index_out_of_range(self):
         """Accessing y10 when only 3 outputs should raise."""
@@ -279,3 +277,61 @@ class TestGradientFlow:
         result = loss(pred, target)
         result.backward()
         assert pred.grad is not None
+
+
+class TestConstraintHardeningRegressions:
+    """Regression tests for M15 and float64 denormalization precision."""
+
+    def test_safe_pow_overflow_and_negative_exponent_stay_finite(self):
+        c_pow = ExpressionConstraint("y0 ** y1")
+        p_big = torch.tensor([[10.0, 25.0]], dtype=torch.float32, requires_grad=True)
+        loss_big = c_pow(p_big)
+        assert torch.isfinite(loss_big)
+        loss_big.backward()
+        assert p_big.grad is not None and torch.isfinite(p_big.grad).all()
+
+        c_neg = ExpressionConstraint("y0 ** -3")
+        p_tiny = torch.tensor([[1.1e-6]], dtype=torch.float32, requires_grad=True)
+        loss_tiny = c_neg(p_tiny)
+        assert torch.isfinite(loss_tiny)
+        loss_tiny.backward()
+        assert p_tiny.grad is not None and torch.isfinite(p_tiny.grad).all()
+
+    def test_clamp_requires_bound_and_empty_subscript_rejected(self):
+        with pytest.raises(ValueError, match="min.*max"):
+            ExpressionConstraint("clamp(y0)")
+        with pytest.raises(ValueError, match="empty"):
+            ExpressionConstraint("x[()]")
+
+    @pytest.mark.parametrize(
+        "mean,std",
+        [
+            ([float("nan")], [1.0]),
+            ([0.0], [0.0]),
+            ([0.0], [-1.0]),
+            ([0.0], [float("inf")]),
+            ([0.0, 1.0], [1.0]),
+        ],
+    )
+    def test_physics_constrained_loss_validates_scaler_buffers(self, mean, std):
+        with pytest.raises(ValueError):
+            PhysicsConstrainedLoss(
+                nn.MSELoss(),
+                [ExpressionConstraint("y0 > 0")],
+                output_mean=mean,
+                output_std=std,
+            )
+
+    def test_physics_constrained_loss_preserves_float64_precision(self):
+        mean = [1e9 + 123.456789]
+        std = [1.0]
+        criterion = PhysicsConstrainedLoss(
+            nn.MSELoss(),
+            [ExpressionConstraint("y0 - 1000000123.456789")],
+            weights=[1.0],
+            output_mean=mean,
+            output_std=std,
+        )
+        pred = torch.zeros((2, 1), dtype=torch.float64, requires_grad=True)
+        loss = criterion(pred, torch.zeros_like(pred))
+        assert loss.item() == pytest.approx(0.0, abs=1e-18)

@@ -627,6 +627,7 @@ class TestSchedulerIntegration:
         lrs = []
         for _ in range(10):
             lrs.append(optimizer.param_groups[0]["lr"])
+            optimizer.step()
             scheduler.step()
 
         # LR should vary (not constant)
@@ -820,16 +821,11 @@ class TestHPOObjectiveExecution:
         trial.report = MagicMock()
         trial.should_prune = MagicMock(return_value=False)
 
-        # Execute the objective - should complete without error
-        try:
-            result = objective(trial)
-            # Result should be a valid loss value (float, not inf)
-            assert isinstance(result, float)
-            assert result < float("inf"), "Objective returned inf - training failed"
-            assert not np.isnan(result), "Objective returned NaN"
-        except optuna.TrialPruned:
-            # Pruning is acceptable - trial was stopped early
-            pass
+        # Execute the objective - trial.should_prune is False so it must complete
+        result = objective(trial)
+        assert isinstance(result, float)
+        assert result < float("inf"), "Objective returned inf - training failed"
+        assert not np.isnan(result), "Objective returned NaN"
 
 
 # ==============================================================================

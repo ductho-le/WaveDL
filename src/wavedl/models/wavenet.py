@@ -168,11 +168,11 @@ class WaveNetBase(BaseModel):
             kernel_size: Convolution kernel size (default: 3)
             dropout_rate: Dropout rate (default: 0.1)
         """
-        super().__init__(in_shape, out_size)
+        super().__init__(in_shape, out_size, in_channels=kwargs.get("in_channels"))
 
-        if len(in_shape) != 1:
+        if len(self.in_shape) != 1:
             raise ValueError(
-                f"WaveNet requires 1D input (L,), got {len(in_shape)}D. "
+                f"WaveNet requires 1D input (L,), got {len(self.in_shape)}D. "
                 "For 2D/3D data, use ResNet, EfficientNet, or Swin."
             )
 
@@ -264,9 +264,6 @@ class WaveNetBase(BaseModel):
                 nn.init.kaiming_normal_(m.weight, mode="fan_out", nonlinearity="relu")
                 if m.bias is not None:
                     nn.init.constant_(m.bias, 0)
-            elif isinstance(m, (nn.GroupNorm, nn.LayerNorm)):
-                nn.init.constant_(m.weight, 1)
-                nn.init.constant_(m.bias, 0)
             elif isinstance(m, nn.Linear):
                 nn.init.xavier_uniform_(m.weight)
                 if m.bias is not None:

@@ -354,3 +354,28 @@ class TestRegistryIntegration:
         model = build_model("cnn", in_shape=(64, 64), out_size=5)
 
         assert isinstance(model, CNN)
+
+    def test_build_model_rejects_unknown_kwargs_and_exports_validator(self):
+        """build_model validates kwargs, exports validate_model_kwargs, and guards block/in_channels."""
+        import wavedl.models as models_pkg
+        from wavedl.models.cnn import CNN
+        from wavedl.models.resnet import BasicBlock, Bottleneck, ResNet18
+
+        assert "validate_model_kwargs" in models_pkg.__all__
+        assert callable(models_pkg.validate_model_kwargs)
+
+        with pytest.raises(ValueError, match="Unknown kwargs for model 'cnn'"):
+            build_model("cnn", in_shape=(32, 32), out_size=2, unknown_arg=123)
+
+        with pytest.raises(ValueError, match="does not support pretrained=True"):
+            build_model("resnet18", in_shape=(32, 32), out_size=2, pretrained=True)
+        assert build_model("resnet18", in_shape=(32, 32), out_size=2, pretrained=False)
+
+        with pytest.raises(ValueError, match="does not support spatial output"):
+            build_model("cnn", in_shape=(32, 32), out_size=2, out_shape=(1, 32, 32))
+
+        with pytest.raises(ValueError, match="in_channels=3"):
+            CNN(in_shape=(32, 32), out_size=2, in_channels=3)
+
+        r18 = ResNet18(in_shape=(32, 32), out_size=2, block=Bottleneck)
+        assert isinstance(r18.layer1[0], BasicBlock)

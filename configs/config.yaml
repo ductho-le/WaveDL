@@ -64,6 +64,7 @@ model: cnn                    # 20+ architecture families (74 variants currently
 
 pretrained: false             # Set to true to use pretrained weights (ImageNet / Kinetics-400)
                               # (effective for pretrained-capable models; ignored otherwise)
+# model_kwargs: {}            # Optional architecture-specific constructor overrides (e.g., {base_channels: 32})
 
 # =============================================================================
 # TRAINING HYPERPARAMETERS

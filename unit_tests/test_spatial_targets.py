@@ -1,7 +1,6 @@
 """End-to-end contracts for dense 2D regression targets."""
 
 import logging
-import pickle
 from argparse import Namespace
 
 import h5py
@@ -198,8 +197,10 @@ def test_stronger_cache_validation_rebuilds_data_missed_by_old_hash(tmp_path, ol
                     loader.dataset[index][0].numpy()[0], inputs[source_index]
                 )
         del train, val, loader
-    with open(tmp_path / "cache" / "data_metadata.pkl", "rb") as file:
-        metadata = pickle.load(file)
+    import json
+
+    with open(tmp_path / "cache" / "data_metadata.json", encoding="utf-8") as file:
+        metadata = json.load(file)
     assert metadata["content_hash_mode"] == "sha256"
     assert metadata["content_hash"] == _compute_file_hash(str(path), mode="sha256")
 
@@ -234,10 +235,12 @@ def test_prepare_data_keeps_dense_target_shape(tmp_path):
     assert scaler.target_shape_ == (2, 11, 13)
     assert batch_x.shape == (2, 1, 16, 16)
     assert batch_y.shape == (2, 2, 11, 13)
-    with open(cache_dir / "data_metadata.pkl", "rb") as file:
-        metadata = pickle.load(file)
+    import json
+
+    with open(cache_dir / "data_metadata.json", encoding="utf-8") as file:
+        metadata = json.load(file)
     assert metadata["output_kind"] == "field"
-    assert metadata["target_shape"] == (2, 11, 13)
+    assert tuple(metadata["target_shape"]) == (2, 11, 13)
     assert (cache_dir / "target_data_cache.dat").exists()
 
 
@@ -365,12 +368,14 @@ def test_legacy_dense_cache_is_rebuilt_and_legacy_resume_is_rejected(tmp_path):
     _, _, scaler, _, _ = prepare_data(
         args, logger, _CPUAccelerator(), cache_dir=str(cache_dir)
     )
-    meta_path = cache_dir / "data_metadata.pkl"
-    with meta_path.open("rb") as file:
-        metadata = pickle.load(file)
+    import json
+
+    meta_path = cache_dir / "data_metadata.json"
+    with meta_path.open("r", encoding="utf-8") as file:
+        metadata = json.load(file)
     metadata.pop("target_normalization_version")
-    with meta_path.open("wb") as file:
-        pickle.dump(metadata, file)
+    with meta_path.open("w", encoding="utf-8") as file:
+        json.dump(metadata, file)
     target_cache = np.memmap(
         cache_dir / "target_data_cache.dat", mode="r+", dtype=np.float32
     )
@@ -461,19 +466,18 @@ def test_load_checkpoint_infers_field_shape_and_prefers_local_scaler(
     parent_scaler = SpatialTargetScaler().fit(
         np.full((2, 1, 6, 7), 999.0, dtype=np.float32)
     )
-    with open(checkpoint_dir / "scaler.pkl", "wb") as file:
-        pickle.dump(local_scaler, file)
-    with open(checkpoint_dir.parent / "scaler.pkl", "wb") as file:
-        pickle.dump(parent_scaler, file)
-    with open(checkpoint_dir / "training_meta.pkl", "wb") as file:
-        pickle.dump(
-            {
-                "model_name": "unet_field",
-                "target_shape": (1, 6, 7),
-                "epoch": 1,
-            },
-            file,
-        )
+    from wavedl.utils.checkpoint_io import save_scaler, save_training_meta
+
+    save_scaler(local_scaler, checkpoint_dir)
+    save_scaler(parent_scaler, checkpoint_dir.parent)
+    save_training_meta(
+        {
+            "model_name": "unet_field",
+            "target_shape": (1, 6, 7),
+            "epoch": 1,
+        },
+        checkpoint_dir,
+    )
     torch.save({}, checkpoint_dir / "model.bin")
 
     captured = {}
@@ -551,3 +555,39 @@ def test_hpo_detects_dense_shape_without_eager_format_conversion(tmp_path, suffi
             file.create_dataset("output_train", data=logical_y)
 
     assert _detect_target_shape(str(path)) == (2, 5, 6)
+
+
+def test_spatial_target_scaler_narrow_dtype_no_intermediate_overflow():
+    """Chunked float64 transform/inverse_transform avoids narrow float16 overflow (M34)."""
+    scaler = SpatialTargetScaler()
+    scaler.mean_ = np.array([[[1e5]]], dtype=np.float64)
+    scaler.scale_ = np.array([[[1e5]]], dtype=np.float64)
+    scaler.var_ = scaler.scale_**2
+    scaler.n_features_in_ = 1
+    scaler.n_samples_seen_ = 2
+    scaler.target_shape_ = (1, 2, 2)
+    scaler.normalization_version_ = SpatialTargetScaler.NORMALIZATION_VERSION
+
+    # float16 max is 65504: (0 - 1e5) would overflow float16 if written before /1e5
+    arr16 = np.zeros((2, 1, 2, 2), dtype=np.float16)
+    transformed = scaler.transform(arr16)
+    assert transformed.dtype == np.float16
+    assert np.isfinite(transformed).all()
+    np.testing.assert_allclose(transformed, -1.0, atol=1e-3)
+
+    # Reverse: (-1.0 * 1e5) would overflow float16 before +1e5
+    inverted = scaler.inverse_transform(transformed)
+    assert inverted.dtype == np.float16
+    assert np.isfinite(inverted).all()
+    np.testing.assert_allclose(inverted, 0.0, atol=1e-2)
+
+
+def test_float64_standard_scaler_rejects_nan_in_transform_and_inverse():
+    """_Float64StandardScaler rejects NaN in transform/inverse_transform (M11)."""
+    from wavedl.utils.targets import create_target_scaler
+
+    scaler = create_target_scaler(np.array([[1.0, 2.0], [3.0, 4.0]]))
+    with pytest.raises(ValueError, match="finite real"):
+        scaler.transform(np.array([[np.nan, 2.0]]))
+    with pytest.raises(ValueError, match="finite real"):
+        scaler.inverse_transform(np.array([[np.nan, 0.0]]))

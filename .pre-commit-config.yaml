@@ -42,7 +42,6 @@ repos:
       - id: check-case-conflict
       # Check YAML syntax
       - id: check-yaml
-        args: [--unsafe]
       # Check TOML syntax
       - id: check-toml
       # Prevent committing large files
@@ -65,7 +64,8 @@ repos:
     hooks:
       - id: clean-cache
         name: clean cache directories
-        entry: python -c "import shutil, pathlib; dirs = {'__pycache__', '.pytest_cache', '.ruff_cache', '.mypy_cache', '.cache', '.hf_cache', '.torch_cache', '.triton_cache', '.inductor_cache', '.matplotlib', '.fontconfig', '.local'}; skip = {'.git', '.venv', 'venv', 'env'}; [shutil.rmtree(p, ignore_errors=True) for p in pathlib.Path('.').rglob('*') if p.is_dir() and not any(part in skip for part in p.parts) and (p.name in dirs or p.name.endswith('.egg-info'))]"
+        entry: python -c "import shutil, pathlib; dirs = {'__pycache__', '.pytest_cache', '.ruff_cache', '.mypy_cache', '.cache', '.triton_cache', '.inductor_cache', '.matplotlib', '.fontconfig'}; skip = {'.git', '.venv', 'venv', 'env'}; [shutil.rmtree(p, ignore_errors=True) for p in pathlib.Path('.').rglob('*') if p.is_dir() and not any(part in skip for part in p.parts) and p.name in dirs]"
         language: python
         pass_filenames: false
         always_run: true
+        stages: [manual]

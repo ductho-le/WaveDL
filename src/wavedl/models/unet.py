@@ -27,7 +27,12 @@ from typing import Any
 import torch
 import torch.nn as nn
 
-from wavedl.models.base import BaseModel, SpatialShape, compute_num_groups
+from wavedl.models.base import (
+    BaseModel,
+    SpatialShape,
+    compute_num_groups,
+    validate_dropout_rate,
+)
 from wavedl.models.registry import register_model
 
 
@@ -44,7 +49,7 @@ def _get_layers(dim: int):
 
 
 def _validate_config(
-    in_shape: SpatialShape, out_size: int, base_channels: int, depth: int
+    in_shape: tuple[int, ...], out_size: int, base_channels: int, depth: int
 ) -> None:
     """Validate dimensions before constructing either U-Net variant."""
     if len(in_shape) not in (1, 2, 3):
@@ -78,7 +83,7 @@ def _validate_config(
             )
 
 
-def _normalization_groups(channels: int, in_shape: SpatialShape, level: int) -> int:
+def _normalization_groups(channels: int, in_shape: tuple[int, ...], level: int) -> int:
     """Keep existing groups except where pooling leaves a singleton field."""
     groups = compute_num_groups(channels)
     if all(size // (2**level) == 1 for size in in_shape) and groups == channels:
@@ -213,20 +218,21 @@ class UNetRegression(BaseModel):
         dropout_rate: float = 0.1,
         **kwargs,
     ):
-        super().__init__(in_shape, out_size)
-        _validate_config(in_shape, out_size, base_channels, depth)
+        super().__init__(in_shape, out_size, in_channels=kwargs.get("in_channels"))
+        _validate_config(self.in_shape, out_size, base_channels, depth)
+        dropout_rate = validate_dropout_rate(dropout_rate)
 
-        self.dim = len(in_shape)
-        self.base_channels = base_channels
-        self.depth = depth
+        self.dim = len(self.in_shape)
+        self.base_channels = int(base_channels)
+        self.depth = int(depth)
         self.dropout_rate = dropout_rate
 
         _, _, _, AdaptivePool = _get_layers(self.dim)
 
         # Channel progression: 64 -> 128 -> 256 -> 512 (for depth=4)
-        features = [base_channels * (2**i) for i in range(depth + 1)]
+        features = [self.base_channels * (2**i) for i in range(self.depth + 1)]
         groups = [
-            _normalization_groups(channels, in_shape, level)
+            _normalization_groups(channels, self.in_shape, level)
             for level, channels in enumerate(features)
         ]
 
@@ -235,20 +241,20 @@ class UNetRegression(BaseModel):
 
         # Encoder (down path)
         self.downs = nn.ModuleList()
-        for i in range(depth):
+        for i in range(self.depth):
             self.downs.append(
                 Down(features[i], features[i + 1], self.dim, groups[i + 1])
             )
 
         # Decoder (up path)
         self.ups = nn.ModuleList()
-        for i in range(depth):
+        for i in range(self.depth):
             self.ups.append(
                 Up(
-                    features[depth - i],
-                    features[depth - 1 - i],
+                    features[self.depth - i],
+                    features[self.depth - 1 - i],
                     self.dim,
-                    groups[depth - 1 - i],
+                    groups[self.depth - 1 - i],
                 )
             )
 
@@ -368,8 +374,9 @@ class UNetField(BaseModel):
         dropout_rate: float = 0.1,
         **kwargs,
     ):
-        super().__init__(in_shape, out_size)
-        _validate_config(in_shape, out_size, base_channels, depth)
+        super().__init__(in_shape, out_size, in_channels=kwargs.get("in_channels"))
+        _validate_config(self.in_shape, out_size, base_channels, depth)
+        dropout_rate = validate_dropout_rate(dropout_rate)
 
         self.dim = len(self.in_shape)
         self.base_channels = int(base_channels)
@@ -411,28 +418,28 @@ class UNetField(BaseModel):
 
         Conv, _, _, _ = _get_layers(self.dim)
 
-        features = [base_channels * (2**i) for i in range(depth + 1)]
+        features = [self.base_channels * (2**i) for i in range(self.depth + 1)]
         groups = [
-            _normalization_groups(channels, in_shape, level)
+            _normalization_groups(channels, self.in_shape, level)
             for level, channels in enumerate(features)
         ]
 
         self.inc = DoubleConv(1, features[0], self.dim, groups[0])
 
         self.downs = nn.ModuleList()
-        for i in range(depth):
+        for i in range(self.depth):
             self.downs.append(
                 Down(features[i], features[i + 1], self.dim, groups[i + 1])
             )
 
         self.ups = nn.ModuleList()
-        for i in range(depth):
+        for i in range(self.depth):
             self.ups.append(
                 Up(
-                    features[depth - i],
-                    features[depth - 1 - i],
+                    features[self.depth - i],
+                    features[self.depth - 1 - i],
                     self.dim,
-                    groups[depth - 1 - i],
+                    groups[self.depth - 1 - i],
                 )
             )
 

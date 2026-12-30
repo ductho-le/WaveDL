@@ -80,6 +80,7 @@ from .registry import (
     import_model_modules,
     list_models,
     register_model,
+    validate_model_kwargs,
 )
 from .regnet import RegNetY1_6GF, RegNetY3_2GF, RegNetY8GF, RegNetY400MF, RegNetY800MF
 from .resnet import (
@@ -189,6 +190,7 @@ __all__ = [
     "import_model_modules",
     "list_models",
     "register_model",
+    "validate_model_kwargs",
 ]
 
 # Add optional timm-based models to __all__ when timm is available

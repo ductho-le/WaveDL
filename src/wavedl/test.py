@@ -45,11 +45,16 @@ import inspect  # noqa: E402
 import json  # noqa: E402
 import logging  # noqa: E402
 import shutil  # noqa: E402
-from contextlib import ExitStack, contextmanager  # noqa: E402
+from collections.abc import Sized  # noqa: E402
+from contextlib import ExitStack, contextmanager, suppress  # noqa: E402
 from pathlib import Path  # noqa: E402
 from tempfile import TemporaryDirectory, TemporaryFile  # noqa: E402
-from typing import Any  # noqa: E402
+from typing import TYPE_CHECKING, Any, cast  # noqa: E402
 from zipfile import ZIP_DEFLATED, ZipFile  # noqa: E402
+
+
+if TYPE_CHECKING:
+    from wavedl.models.base import BaseModel
 
 # Force Agg backend before pyplot import (headless HPC nodes have no display)
 import matplotlib  # noqa: E402
@@ -356,14 +361,16 @@ def load_data_for_inference(
     )
 
     # Log results
+    n_samples: int | str = len(X) if isinstance(X, Sized) else "unknown"
+    x_shape = getattr(X, "shape", None)
     if y is not None:
         lazy_note = " (streaming)" if isinstance(y, ManifestTargets) else ""
         logging.info(
-            f"   ✔ Loaded {len(X)} samples | Input: {X.shape} | Target: {y.shape}{lazy_note}"
+            f"   ✔ Loaded {n_samples} samples | Input: {x_shape} | Target: {y.shape}{lazy_note}"
         )
     else:
         logging.info(
-            f"   ✔ Loaded {len(X)} samples | Input: {X.shape} | Target: None (predictions only)"
+            f"   ✔ Loaded {n_samples} samples | Input: {x_shape} | Target: None (predictions only)"
         )
 
     return X, y
@@ -379,6 +386,8 @@ def load_checkpoint(
     model_name: str | None = None,
     out_shape: tuple[int, ...] | None = None,
     in_channels: int | None = None,
+    *,
+    allow_pickle: bool = False,
 ) -> tuple[nn.Module, Any]:
     """
     Load model and scaler from Accelerate checkpoint directory.
@@ -404,7 +413,7 @@ def load_checkpoint(
         )
 
     # Load training metadata (prefers safe training_meta.json, falls back to legacy .pkl)
-    meta = load_training_meta(checkpoint_dir)
+    meta = load_training_meta(checkpoint_dir, allow_pickle=allow_pickle)
     if meta is not None:
         best_val = meta.get("best_val_loss")
         val_str = f"{best_val:.6f}" if isinstance(best_val, (int, float)) else "N/A"
@@ -507,8 +516,9 @@ def load_checkpoint(
     model_kwargs.update(pretrained=False, in_channels=in_channels)
     if out_shape is not None and len(out_shape) > 1:
         model_kwargs["out_shape"] = out_shape
-    model = build_model(
-        model_name, in_shape=in_shape, out_size=out_size, **model_kwargs
+    model = cast(
+        "BaseModel",
+        build_model(model_name, in_shape=in_shape, out_size=out_size, **model_kwargs),
     )
 
     # Load weights (prefer newest file if multiple formats exist, tie-breaking by format)
@@ -584,15 +594,20 @@ def load_checkpoint(
     state_dict = cleaned_dict
 
     model.load_state_dict(state_dict)
-    model._wavedl_model_name = model_name
-    model._wavedl_preprocessing = (meta or {}).get("preprocessing", {})
-    model._wavedl_in_channels = in_channels
+    for attr_name, attr_val in (
+        ("_wavedl_model_name", model_name),
+        ("_wavedl_preprocessing", (meta or {}).get("preprocessing", {})),
+        ("_wavedl_in_channels", in_channels),
+    ):
+        setattr(model, attr_name, attr_val)
     model.eval()
 
     logging.info(f"   ✔ Loaded weights from: {weight_path.name}")
 
     # Load scaler (prefers checkpoint-local scaler.json, falls back to legacy scaler.pkl)
-    scaler, scaler_path = load_scaler(checkpoint_dir, fallback_parent=True)
+    scaler, scaler_path = load_scaler(
+        checkpoint_dir, fallback_parent=True, allow_pickle=allow_pickle
+    )
     if scaler is None or scaler_path is None:
         raise FileNotFoundError(
             f"Scaler not found in {checkpoint_dir} or {checkpoint_dir.parent} "
@@ -665,7 +680,7 @@ def run_inference(
     model.eval()
 
     if num_workers < 0:
-        if len(X) <= batch_size:
+        if isinstance(X, Sized) and len(X) <= batch_size:
             num_workers = 0
         else:
             try:
@@ -747,6 +762,10 @@ class ModelWithDenormalization(nn.Module):
             ``(C,1,1)`` for dense fields.
         scaler_scale: Per-target scales with the same shape as ``scaler_mean``.
     """
+
+    scaler_mean: torch.Tensor
+    scaler_mean_residual: torch.Tensor
+    scaler_scale: torch.Tensor
 
     def __init__(
         self, model: nn.Module, scaler_mean: np.ndarray, scaler_scale: np.ndarray
@@ -1013,19 +1032,38 @@ def _validate_onnx_export(
         )
         onnx_output = ort_session.run(None, {"input": sample_input.numpy()})[0]
 
-        # Numerical comparison (scale absolute tolerance when physical-unit
-        # de-normalization is embedded so large scales like GPa do not trigger
-        # false positives near zero where rtol * |y| vanishes).
-        effective_atol = atol
+        # Numerical comparison (scale absolute tolerance per target/channel when
+        # physical-unit de-normalization is embedded so large scales like GPa
+        # do not trigger false positives near zero without blinding small-scale
+        # targets/channels).
         scaler_scale = getattr(pytorch_model, "scaler_scale", None)
         if isinstance(scaler_scale, torch.Tensor) and scaler_scale.numel() > 0:
-            max_scale = float(scaler_scale.detach().abs().max().item())
-            if np.isfinite(max_scale) and max_scale > 1.0:
-                effective_atol = atol * max_scale
+            scale_np = np.abs(scaler_scale.detach().cpu().numpy()).astype(np.float64)
+            if not np.isfinite(scale_np).all():
+                logging.warning("   ⚠ Non-finite scaler_scale during ONNX validation")
+                return False
+            atol_arr = atol * np.maximum(1.0, scale_np)
+            if pytorch_output.ndim == 4 and atol_arr.ndim == 1:
+                atol_arr = atol_arr.reshape(1, -1, 1, 1)
+            elif atol_arr.ndim == pytorch_output.ndim - 1:
+                atol_arr = np.expand_dims(atol_arr, axis=0)
+            diff = np.abs(pytorch_output - onnx_output)
+            max_diff = float(diff.max()) if diff.size else 0.0
+            is_close = bool(
+                np.all(
+                    np.isfinite(pytorch_output)
+                    & np.isfinite(onnx_output)
+                    & (diff <= atol_arr + rtol * np.abs(onnx_output))
+                )
+            )
+        else:
+            diff = np.abs(pytorch_output - onnx_output)
+            max_diff = float(diff.max()) if diff.size else 0.0
+            is_close = bool(
+                np.allclose(pytorch_output, onnx_output, rtol=rtol, atol=atol)
+            )
 
-        max_diff = np.abs(pytorch_output - onnx_output).max()
-
-        if np.allclose(pytorch_output, onnx_output, rtol=rtol, atol=effective_atol):
+        if is_close:
             logging.info(f"   ✔ Numerical validation passed (max diff: {max_diff:.2e})")
             return True
         else:
@@ -1219,6 +1257,22 @@ def _metrics_from_streaming_tracker(
 
 
 @contextmanager
+def _atomic_csv_file(path: Path):
+    """Write CSV output to a sibling temp file and atomically replace on success."""
+    tmp_path = path.parent / f".{path.name}.tmp.{os.getpid()}"
+    try:
+        with tmp_path.open("w", encoding="utf-8", newline="") as file:
+            yield file
+            file.flush()
+            os.fsync(file.fileno())
+        os.replace(tmp_path, path)
+    except BaseException:
+        with suppress(OSError):
+            tmp_path.unlink(missing_ok=True)
+        raise
+
+
+@contextmanager
 def _dense_prediction_archive(
     path: Path,
     shape: tuple[int, ...],
@@ -1374,9 +1428,7 @@ def _run_streaming_manifest_evaluation(
             )
         elif save_predictions_flag:
             saved_path = output_dir / "predictions.csv"
-            csv_file = outputs.enter_context(
-                saved_path.open("w", encoding="utf-8", newline="")
-            )
+            csv_file = outputs.enter_context(_atomic_csv_file(saved_path))
             csv_writer = csv.writer(csv_file)
             header = (
                 [f"True_{name}" for name in resolved_names]
@@ -1857,13 +1909,16 @@ def main():
     meta_model_name = None
     meta_in_channels = None
     try:
-        _meta = load_training_meta(args.checkpoint)
+        _meta = load_training_meta(args.checkpoint, allow_pickle=args.allow_pickle)
         if isinstance(_meta, dict):
             meta_in_shape = _meta.get("in_shape")
             meta_in_channels = _meta.get("in_channels")
             meta_model_name = _meta.get("model_name")
             if _meta.get("target_shape") is not None:
                 meta_target_shape = tuple(_meta["target_shape"])
+    except ValueError as meta_err:
+        if "--allow_pickle" in str(meta_err):
+            raise
     except Exception:
         pass
 
@@ -1965,7 +2020,7 @@ def main():
     else:
         # Infer from checkpoint scaler (prefers safe scaler.json, falls back to legacy .pkl)
         temp_scaler, temp_scaler_path = load_scaler(
-            args.checkpoint, fallback_parent=True
+            args.checkpoint, fallback_parent=True, allow_pickle=args.allow_pickle
         )
         if temp_scaler is not None and temp_scaler_path is not None:
             out_size = len(temp_scaler.scale_)
@@ -1980,7 +2035,9 @@ def main():
     # Load model and scaler
     logger.info(f"Loading checkpoint from: {args.checkpoint}")
     if target_shape is None:
-        shape_scaler, _ = load_scaler(args.checkpoint, fallback_parent=True)
+        shape_scaler, _ = load_scaler(
+            args.checkpoint, fallback_parent=True, allow_pickle=args.allow_pickle
+        )
         if shape_scaler is not None:
             target_shape = scaler_target_shape(shape_scaler, out_size)
     target_shape = target_shape or (out_size,)
@@ -2001,6 +2058,7 @@ def main():
             args.model,
             out_shape=target_shape,
             in_channels=int(X_test.shape[1]),
+            allow_pickle=args.allow_pickle,
         )
 
         # Ensure output directory exists before any file operations (including ONNX export)

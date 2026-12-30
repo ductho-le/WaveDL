@@ -8,10 +8,13 @@ model (SSM) as a 1D convolution via FFT, yielding O(L log L) complexity
 and full compatibility with torch.compile.
 
 **Key Features**:
-    - S4D-Lin kernel: diagonal SSM with HiPPO-LegS initialization
+    - S4D-Lin kernel: diagonal SSM with HiPPO-LegS initialization and ZOH discretization
     - O(L log L) convolution via torch.fft (no recurrence at train time)
     - Fully vectorized: no Python loops over sequence length
-    - MPS-compatible: complex arithmetic via real/imag tensor pairs
+    - Real/imag kernel parameterization (avoids complex parameter storage); FFT
+      convolution uses ``torch.fft.rfft``/``irfft`` (depends on backend FFT support)
+    - ONNX export falls back to causal depthwise ``F.conv1d`` with kernel length ``L``
+      (exact parity, ``O(L^2 * d_model)`` complexity per layer — best for short/medium ``L``)
     - torch.compile-safe: no dynamic control flow
 
 **Variants**:
@@ -56,17 +59,20 @@ class S4DKernel(nn.Module):
     """
     Diagonal S4D-Lin kernel computed via FFT convolution.
 
-    Implements the closed-form convolution kernel for a diagonal SSM:
-        h_n = C * (exp(A_n * L) - 1) / A_n   [S4D-Lin approximation]
+    Implements the closed-form ZOH-discretized convolution kernel for a
+    diagonal SSM:
+        A_bar = exp(dt * A),   B_bar = (exp(dt * A) - 1) / A
+        K[t]  = Re(sum_n C_n * B_bar_n * A_bar_n^t)
 
     where A = diag(A_0, ..., A_{N-1}) with HiPPO-LegS initialization:
         A_n = -1/2 + i*pi*n
 
-    The full kernel K(t) = sum_n C_n * exp(A_n * t) * B_n is computed
-    as a 1D FFT convolution in O(L log L).
+    The full kernel is applied as a causal 1D FFT convolution in O(L log L)
+    (falling back to direct causal ``F.conv1d`` of complexity ``O(L^2 * d_model)``
+    during ONNX export).
 
-    To maintain MPS (Apple Silicon) compatibility, complex numbers are
-    represented as pairs of real tensors (real, imag) throughout.
+    Complex parameters and ZOH arithmetic are represented as pairs of real
+    tensors (real, imag) to avoid complex parameter storage issues on MPS/ONNX.
 
     Args:
         d_model: Number of channels (model dimension)
@@ -85,9 +91,14 @@ class S4DKernel(nn.Module):
         super().__init__()
         self.d_model = d_model
         self.d_state = d_state
+        # Version 2 uses per-channel log_dt (d_model, 1) and ZOH B_bar scaling.
+        # Legacy v1 checkpoints (absent s4d_version, log_dt shape (d_model, d_state))
+        # load with _legacy_v1=True to preserve bit-exact legacy behavior.
+        self.register_buffer("s4d_version", torch.tensor(2, dtype=torch.int64))
+        self._legacy_v1 = False
 
-        # Log step size (learnable), shape: (d_model, d_state)
-        log_dt = torch.rand(d_model, d_state) * (
+        # Per-channel log step size (learnable), shape: (d_model, 1)
+        log_dt = torch.rand(d_model, 1) * (
             math.log(dt_max) - math.log(dt_min)
         ) + math.log(dt_min)
         self.log_dt = nn.Parameter(log_dt)
@@ -98,15 +109,74 @@ class S4DKernel(nn.Module):
         A_real = -0.5 * torch.ones(d_state)
         A_imag = math.pi * n
         # Store as learnable parameters (real and imag separately).
-        # A_real is clamped to non-positive in forward() to prevent
-        # exponential growth of the SSM kernel (divergence → NaN).
+        # A_real is forced strictly negative in forward() to prevent
+        # exponential growth of the SSM kernel (divergence -> NaN).
         self.A_real = nn.Parameter(A_real)  # (d_state,)
         self.A_imag = nn.Parameter(A_imag)  # (d_state,)
 
-        # C and B parameters (complex, stored as real+imag)
+        # C parameters (complex, stored as real+imag)
         # Shape: (d_model, d_state)
         self.C_real = nn.Parameter(torch.randn(d_model, d_state) * 0.02)
         self.C_imag = nn.Parameter(torch.randn(d_model, d_state) * 0.02)
+
+    def _load_from_state_dict(
+        self,
+        state_dict,
+        prefix,
+        local_metadata,
+        strict,
+        missing_keys,
+        unexpected_keys,
+        error_msgs,
+    ):
+        ver_key = f"{prefix}s4d_version"
+        log_dt_key = f"{prefix}log_dt"
+        ver = state_dict.get(ver_key)
+        if ver is None or (ver.numel() == 1 and int(ver.item()) < 2):
+            self._legacy_v1 = True
+            if ver is None:
+                state_dict[ver_key] = torch.tensor(
+                    1, dtype=torch.int64, device=self.s4d_version.device
+                )
+            legacy_log_dt = state_dict.get(log_dt_key)
+            if (
+                legacy_log_dt is not None
+                and legacy_log_dt.shape != self.log_dt.shape
+                and legacy_log_dt.shape == (self.d_model, self.d_state)
+            ):
+                self.log_dt = nn.Parameter(
+                    torch.empty_like(
+                        legacy_log_dt,
+                        device=self.log_dt.device,
+                        dtype=self.log_dt.dtype,
+                    ),
+                    requires_grad=self.log_dt.requires_grad,
+                )
+        else:
+            self._legacy_v1 = False
+            v2_log_dt = state_dict.get(log_dt_key)
+            if (
+                v2_log_dt is not None
+                and v2_log_dt.shape != self.log_dt.shape
+                and v2_log_dt.shape == (self.d_model, 1)
+            ):
+                self.log_dt = nn.Parameter(
+                    torch.empty_like(
+                        v2_log_dt,
+                        device=self.log_dt.device,
+                        dtype=self.log_dt.dtype,
+                    ),
+                    requires_grad=self.log_dt.requires_grad,
+                )
+        super()._load_from_state_dict(
+            state_dict,
+            prefix,
+            local_metadata,
+            strict,
+            missing_keys,
+            unexpected_keys,
+            error_msgs,
+        )
 
     # Maximum chunk size along L for kernel computation.
     # Limits peak intermediate memory to chunk_size * d_model * d_state * ~4 tensors.
@@ -153,12 +223,38 @@ class S4DKernel(nn.Module):
             # Discretize: A_bar = exp(dt * A)
             # Use -abs(A_real).clamp(min=1e-4) instead of clamp(max=0) so poles
             # stay strictly stable without zero-gradient dead zones if A_real > 0.
-            dA_real = dt * (-self.A_real.to(dtype=work_dtype).abs().clamp(min=1e-4))
-            dA_imag = dt * self.A_imag.to(dtype=work_dtype)
+            A_r = -self.A_real.to(dtype=work_dtype).abs().clamp(min=1e-4)
+            A_i = self.A_imag.to(dtype=work_dtype)
+            dA_real = dt * A_r
+            dA_imag = dt * A_i
 
             # C coefficients (broadcast-ready)
-            C_r = self.C_real.to(dtype=work_dtype).unsqueeze(0)  # (1, d_model, d_state)
-            C_i = self.C_imag.to(dtype=work_dtype).unsqueeze(0)  # (1, d_model, d_state)
+            C_raw_r = self.C_real.to(dtype=work_dtype)  # (d_model, d_state)
+            C_raw_i = self.C_imag.to(dtype=work_dtype)  # (d_model, d_state)
+            if self._legacy_v1:
+                C_r = C_raw_r.unsqueeze(0)
+                C_i = C_raw_i.unsqueeze(0)
+            else:
+                # ZOH discretization: B_bar = (exp(dt * A) - 1) / A, computed in
+                # real/imag arithmetic (MPS/ONNX safe). Using expm1 and half-angle
+                # sin^2 avoids catastrophic cancellation for small dt * A.
+                # ONNX opset 17 lacks aten::expm1, so use a Taylor fallback on export.
+                half_sin = torch.sin(0.5 * dA_imag)
+                if torch.onnx.is_in_onnx_export():
+                    expm1_real = torch.where(
+                        dA_real.abs() < 1e-4,
+                        dA_real * (1.0 + 0.5 * dA_real + dA_real * dA_real / 6.0),
+                        torch.exp(dA_real) - 1.0,
+                    )
+                else:
+                    expm1_real = torch.expm1(dA_real)
+                exp_m1_r = expm1_real * torch.cos(dA_imag) - 2.0 * half_sin * half_sin
+                exp_m1_i = torch.exp(dA_real) * torch.sin(dA_imag)
+                denom = (A_r * A_r + A_i * A_i).clamp(min=1e-12)
+                B_r = (exp_m1_r * A_r + exp_m1_i * A_i) / denom
+                B_i = (exp_m1_i * A_r - exp_m1_r * A_i) / denom
+                C_r = (C_raw_r * B_r - C_raw_i * B_i).unsqueeze(0)
+                C_i = (C_raw_r * B_i + C_raw_i * B_r).unsqueeze(0)
 
             chunk_size = self._KERNEL_CHUNK_SIZE
             seq_len = int(L)
@@ -324,7 +420,7 @@ class S4DBase(BaseModel):
             expand: FFN expansion factor (default: 2)
             dropout_rate: Dropout rate (default: 0.1)
         """
-        super().__init__(in_shape, out_size)
+        super().__init__(in_shape, out_size, in_channels=kwargs.get("in_channels"))
 
         if len(self.in_shape) != 1:
             raise ValueError(
@@ -396,7 +492,10 @@ class S4DBase(BaseModel):
             elif isinstance(m, nn.Conv1d):
                 nn.init.kaiming_normal_(m.weight, mode="fan_out", nonlinearity="relu")
                 if m.bias is not None:
-                    nn.init.constant_(m.bias, 0)
+                    # Non-zero channel bias prevents all-zero h(t) on pre-arrival
+                    # zero samples before layers[0].norm (LayerNorm) and avoids
+                    # Layer-0 amplitude erasure (LayerNorm(w * x) == sign(x) * u).
+                    nn.init.normal_(m.bias, mean=0.0, std=0.1)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         """

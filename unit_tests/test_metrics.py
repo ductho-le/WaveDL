@@ -428,3 +428,61 @@ class TestEdgeCases:
             tracker.update(1e-10)
 
         assert tracker.avg == pytest.approx(1e-10, rel=1e-6)
+
+    def test_small_si_targets_preserve_r2_pearson_and_streaming_metrics(self):
+        """Small non-constant SI quantities (<= 1e-14) must not be zeroed out (M32)."""
+        import matplotlib.pyplot as plt
+
+        from wavedl.utils.metrics import StreamingFieldMetrics
+
+        y_true = np.array(
+            [1e-18, 2e-18, 3e-18, 4e-18, 5e-18], dtype=np.float64
+        ).reshape(-1, 1)
+        y_pred = y_true * 1.01
+
+        assert calc_pearson(y_true, y_pred) == pytest.approx(1.0, abs=1e-12)
+        assert calc_per_target_r2(y_true, y_pred)[0] > 0.999
+
+        sfm = StreamingFieldMetrics(1)
+        sfm.update(y_true, y_pred)
+        r2_mean, pcc, _ = sfm.compute()
+        assert r2_mean > 0.999
+        assert pcc == pytest.approx(1.0, abs=1e-12)
+
+        fig = plot_scientific_scatter(y_true, y_pred)
+        try:
+            assert (
+                "0.999" in fig.axes[0].get_title()
+                or "1.0000" in fig.axes[0].get_title()
+            )
+        finally:
+            plt.close(fig)
+
+        # Constant small SI target still behaves as constant
+        const_small = np.full((5, 1), 1e-18, dtype=np.float64)
+        assert calc_pearson(const_small, const_small) == 0.0
+        assert calc_per_target_r2(const_small, const_small)[0] == 1.0
+
+    def test_training_curves_nonpositive_and_wide_decade_range(self):
+        """create_training_curves handles non-positive values without log warnings and caps ticks."""
+        import warnings
+
+        import matplotlib.pyplot as plt
+
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            fig = create_training_curves(
+                [{"epoch": 1, "train_loss": 0.0, "val_loss": 0.0, "lr": 0.0}]
+            )
+            plt.close(fig)
+        assert not any("cannot be log-scaled" in str(w.message) for w in caught)
+
+        wide_history = [
+            {"epoch": 1, "train_loss": 1e-30, "val_loss": 1e20},
+            {"epoch": 2, "train_loss": 1e-10, "val_loss": 1e5},
+        ]
+        fig2 = create_training_curves(wide_history, show_lr=False)
+        try:
+            assert len(fig2.axes[0].get_yticks()) <= 9
+        finally:
+            plt.close(fig2)

@@ -38,7 +38,9 @@ def compute_num_groups(num_channels: int, preferred_groups: int = 32) -> int:
     Compute valid num_groups for GroupNorm that divides num_channels evenly.
 
     GroupNorm requires num_channels to be divisible by num_groups. This function
-    tries preferred_groups, then common divisors no larger than that value.
+    tries preferred_groups, then common divisors no larger than that value while
+    keeping at least two channels per group whenever ``num_channels > 1`` so
+    singleton spatial grids do not collapse to degenerate InstanceNorm.
 
     Args:
         num_channels: Number of channels to normalize (must be positive)
@@ -50,6 +52,7 @@ def compute_num_groups(num_channels: int, preferred_groups: int = 32) -> int:
     Example:
         >>> compute_num_groups(64)  # Returns 32
         >>> compute_num_groups(48)  # Returns 16 (48 % 32 != 0)
+        >>> compute_num_groups(32)  # Returns 16 (keeps >= 2 channels/group)
         >>> compute_num_groups(7)  # Returns 1 (prime number)
     """
     for name, value in (
@@ -59,8 +62,9 @@ def compute_num_groups(num_channels: int, preferred_groups: int = 32) -> int:
         if not isinstance(value, Integral) or isinstance(value, bool) or value <= 0:
             raise ValueError(f"{name} must be a positive integer.")
 
-    # Preserve established power-of-2 group choices while respecting the requested maximum.
-    cap = min(int(num_channels), int(preferred_groups))
+    # Preserve established power-of-2 group choices while respecting the requested
+    # maximum and keeping >= 2 channels per group whenever num_channels > 1.
+    cap = min(max(1, int(num_channels) // 2), int(preferred_groups))
     candidates = [int(preferred_groups)]
     power = 1 << (cap.bit_length() - 1)
     while power >= 2:
@@ -188,6 +192,24 @@ class BaseModel(nn.Module, ABC):
             or out_size <= 0
         ):
             raise ValueError("out_size must be a positive integer.")
+        if "in_channels" in kwargs and kwargs["in_channels"] is not None:
+            in_channels = kwargs["in_channels"]
+            if (
+                not isinstance(in_channels, Integral)
+                or isinstance(in_channels, bool)
+                or in_channels <= 0
+            ):
+                raise ValueError(
+                    f"in_channels must be a positive integer, got {in_channels!r}."
+                )
+            in_channels = int(in_channels)
+            supported = getattr(self, "supported_input_channels", (1,))
+            if supported is not None and in_channels not in supported:
+                raise ValueError(
+                    f"{self.__class__.__name__} does not support "
+                    f"in_channels={in_channels}; "
+                    f"supported_input_channels={supported}."
+                )
         self.in_shape = tuple(int(size) for size in spatial_shape)
         self.out_size = int(out_size)
 
@@ -277,11 +299,16 @@ class BaseModel(nn.Module, ABC):
         """
         from wavedl.models._pretrained_utils import freeze_backbone
 
-        freeze_backbone(self.backbone, exclude_patterns=list(trainable_heads))
+        backbone = self.backbone
+        if not isinstance(backbone, nn.Module):
+            raise AttributeError(
+                f"{self.__class__.__name__}.backbone must be an nn.Module."
+            )
+        freeze_backbone(backbone, exclude_patterns=list(trainable_heads))
         self._backbone_trainable_heads = trainable_heads
-        self.backbone.eval()
+        backbone.eval()
         for path in trainable_heads:
-            self.backbone.get_submodule(path).train(self.training)
+            backbone.get_submodule(path).train(self.training)
 
     def train(self, mode: bool = True):
         """Set training mode while keeping explicitly frozen features fixed."""
@@ -289,9 +316,11 @@ class BaseModel(nn.Module, ABC):
         if getattr(self, "freeze_backbone", False) and hasattr(
             self, "_backbone_trainable_heads"
         ):
-            self.backbone.eval()
-            for path in self._backbone_trainable_heads:
-                self.backbone.get_submodule(path).train(mode)
+            backbone = self.backbone
+            if isinstance(backbone, nn.Module):
+                backbone.eval()
+                for path in self._backbone_trainable_heads:
+                    backbone.get_submodule(path).train(mode)
         return self
 
     def count_parameters(self, trainable_only: bool = True) -> int:

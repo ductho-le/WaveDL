@@ -106,7 +106,7 @@ class SwinTransformerBase(BaseModel):
             freeze_backbone: Freeze backbone for fine-tuning (default: False)
             regression_hidden: Hidden units in regression head (default: 512)
         """
-        super().__init__(in_shape, out_size)
+        super().__init__(in_shape, out_size, in_channels=kwargs.get("in_channels"))
 
         if not SWIN_AVAILABLE:
             raise ImportError(
@@ -125,7 +125,7 @@ class SwinTransformerBase(BaseModel):
             )
         if (
             isinstance(regression_hidden, bool)
-            or not isinstance(regression_hidden, Integral)
+            or not isinstance(regression_hidden, (int, Integral))
             or regression_hidden <= 0
         ):
             raise ValueError(

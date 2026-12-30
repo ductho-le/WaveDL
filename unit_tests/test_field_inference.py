@@ -123,9 +123,18 @@ def test_loading_unversioned_dense_checkpoint_requires_retraining(
         pickle.dump(scaler, file)
     monkeypatch.setattr(inference, "get_model", lambda _name: model)
     monkeypatch.setattr(inference, "build_model", lambda *args, **kwargs: model)
-    with pytest.raises(ValueError, match="older target normalization version"):
+    with pytest.raises(ValueError, match="allow_pickle"):
         inference.load_checkpoint(
             str(tmp_path), (2, 2), 1, model_name="unet_field", out_shape=(1, 2, 2)
+        )
+    with pytest.raises(ValueError, match="older target normalization version"):
+        inference.load_checkpoint(
+            str(tmp_path),
+            (2, 2),
+            1,
+            model_name="unet_field",
+            out_shape=(1, 2, 2),
+            allow_pickle=True,
         )
 
 

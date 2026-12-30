@@ -1170,7 +1170,7 @@ try {
             cv
            </span>
           </div>
-          <input aria-label="Number of Folds" id="f_cv" max="100" min="2" oninput="syncFromForm()" type="number"/>
+          <input aria-label="Number of Folds" id="f_cv" max="100" min="2" oninput="syncFromForm()" onblur="onCvBlur()" type="number"/>
          </div>
          <label class="toggle-card" style="background:var(--surface);">
           <div class="toggle-info">
@@ -1527,6 +1527,7 @@ try {
           <option value="pdf">pdf</option>
           <option value="svg">svg</option>
           <option value="eps">eps</option>
+          <option value="tiff">tiff</option>
          </select>
         </div>
         <div class="field">
@@ -1770,6 +1771,34 @@ try {
     </button>
    </div>
    <div class="file-list" id="browserList">
+   </div>
+  </div>
+ </div>
+ <!-- Remote Session Token Modal (used only under --allow-remote) -->
+ <div aria-labelledby="tokenTitle" aria-modal="true" class="modal-backdrop" id="tokenModal" role="dialog">
+  <div class="modal modal-sm">
+   <div class="modal-header">
+    <span id="tokenTitle">
+     Remote Session Token
+    </span>
+   </div>
+   <div class="token-modal-body">
+    <p class="field-help" style="margin-top:0;">
+     WaveDL Studio is running in <code>--allow-remote</code> mode. Paste the session token printed in the server terminal to authenticate API requests.
+    </p>
+    <div class="field" style="margin-bottom:12px;">
+     <div class="field-label">
+      <label for="remoteTokenInput">Session token</label>
+      <span class="field-key">X-WaveDL-Token</span>
+     </div>
+     <input autocomplete="off" id="remoteTokenInput" onkeydown="if(event.key==='Enter')submitRemoteToken()" placeholder="Paste token from terminal…" spellcheck="false" type="password"/>
+    </div>
+    <div class="token-error" id="tokenError" role="alert"></div>
+    <div class="token-actions">
+     <button class="btn-brand" id="tokenSubmitBtn" onclick="submitRemoteToken()" type="button">
+      Authenticate
+     </button>
+    </div>
    </div>
   </div>
  </div>

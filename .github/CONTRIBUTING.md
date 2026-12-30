@@ -37,54 +37,67 @@ python -c "from wavedl import __version__; print(f'WaveDL v{__version__}')"
 # Run tests
 pytest
 
-# Run linting
+# Run linting, format check, and static type checking
 ruff check .
+ruff format --check .
+mypy src/wavedl
 ```
 
 ## Code Quality
 
-We use **Ruff** for linting and formatting, enforced via pre-commit hooks and CI.
+WaveDL uses **Ruff** for linting and formatting, plus **mypy**, configured under `[tool.mypy]` in `pyproject.toml`, for static type checking in CI.
 
 ### Automatic Checks (on every commit)
 
-Once you run `pre-commit install`, these checks run automatically before each commit:
+Once `pre-commit install` has been run, these hooks run before each commit:
 
 | Check | Purpose |
 |-------|---------|
-| **Ruff linter** | Catches errors, unused imports, style issues |
-| **Ruff formatter** | Auto-formats code to consistent style |
-| **File hygiene** | Trailing whitespace, end-of-file, YAML/TOML validation |
+| **Ruff linter** | Catches errors, unused imports, and style issues |
+| **Ruff formatter** | Formats code to consistent style |
+| **File hygiene** | Trims trailing whitespace, fixes line endings, and checks YAML, TOML, and Python AST |
 
-### Manual Check
+### Manual Checks
 
-To run all checks manually:
+Run all standard hooks and static type checking across the repository with:
 
 ```bash
 pre-commit run --all-files
+mypy src/wavedl
+```
+
+The `clean-cache` hook is configured for the `manual` stage in `.pre-commit-config.yaml` so routine commits do not wipe local caches. Run it explicitly when you want to clear temporary cache directories:
+
+```bash
+pre-commit run clean-cache --hook-stage manual
 ```
 
 ### Code Style Guidelines
 
 - Follow PEP 8 (enforced by Ruff)
-- Use type hints for function signatures
-- Include docstrings for public functions and classes
-- Line length: 88 characters (Ruff default)
+- Add type hints to function signatures
+- Write clear docstrings for public functions and classes
+- Keep line length within 88 characters (Ruff default)
 
 ## Running Tests
 
-Run the full unit test suite before submitting any changes:
+Run the unit test suite before submitting changes:
 
 ```bash
 # Run all tests (including slow tests)
 pytest unit_tests/ -v
 
-# Run fast tests only (only few seconds)
+# Run fast tests only (finishes in seconds)
 pytest unit_tests/ -v -m "not slow"
+
+# Run CUDA GPU tests on a GPU node
+pytest unit_tests/ -v -m "gpu"
+
+# Run stdlib-only GUI tests without ML dependencies
+PYTHONPATH=src python -m unittest discover -s unit_tests -p test_gui.py -v
 ```
 
-Investigate new warnings; documented upstream compatibility warnings may remain.
-For CPU validation, set `OMP_NUM_THREADS=1`, `MKL_NUM_THREADS=1`,
-`HF_HUB_OFFLINE=1`, and `ACCELERATE_USE_CPU=true`.
+Investigate any new warnings; documented upstream compatibility warnings remain filtered to third-party packages in `pyproject.toml`. On high-core-count HPC machines, set `OMP_NUM_THREADS=2` when running pytest with parallel workers (`-n`) so OpenMP threads do not oversubscribe CPU cores. For deterministic CPU-only validation matching CI, set `OMP_NUM_THREADS=1`, `MKL_NUM_THREADS=1`, `HF_HUB_OFFLINE=1`, and `ACCELERATE_USE_CPU=true`.
 
 Also validate the shipped distribution and real distributed execution:
 
@@ -110,7 +123,7 @@ Windows, and macOS; the full architecture suite runs separately on Linux.
 1. Fork the repository
 2. Create a feature branch (`git checkout -b feature/your-feature`)
 3. Make your changes with clear commit messages
-4. Run `pre-commit run --all-files` to ensure code quality
+4. Run `pre-commit run --all-files` and `mypy src/wavedl` to check code style and types
 5. Run `pytest unit_tests -v` to ensure tests pass
 6. Submit a pull request with a clear description
 
@@ -121,12 +134,9 @@ See [`src/wavedl/models/_template.py`](../src/wavedl/models/_template.py) for a 
 New models should:
 - Inherit from `BaseModel`
 - Use the `@register_model("model_name")` decorator
-- Support 1D, 2D, and 3D input shapes (if possible)
-- Declare their output contract: vector models return `(B, out_size)`; dense
-  2D models accept `out_shape=(C, H, W)`, set
-  `supports_spatial_output = True`, and return `(B, C, H, W)`
-- Set `requires_spatial_output = True` when the architecture cannot be used
-  with vector targets
+- Support 1D, 2D, and 3D input shapes when the architecture allows
+- Declare their output contract: vector models return `(B, out_size)`; dense 2D models accept `out_shape` with shape `(C, H, W)`, set `supports_spatial_output = True`, and return `(B, C, H, W)`
+- Set `requires_spatial_output = True` when the architecture cannot be used with vector targets
 - Include docstrings and type hints
 
 ## Releasing (Maintainers)

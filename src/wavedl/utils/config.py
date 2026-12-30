@@ -185,6 +185,13 @@ def _flatten_config(
 _DEFAULT_KEY_ALIASES: dict[str, str] = {
     "import": "import_modules",
     "mixed_precision": "precision",
+    "model_name": "model",
+    "loss_type": "loss",
+    "loss_name": "loss",
+    "optimizer_type": "optimizer",
+    "optimizer_name": "optimizer",
+    "scheduler_type": "scheduler",
+    "scheduler_name": "scheduler",
 }
 
 
@@ -385,7 +392,13 @@ def save_config(
         >>> save_config(args, "output/effective_config.yaml")
     """
     if exclude_keys is None:
-        exclude_keys = ["list_models", "fresh", "resume"]
+        exclude_keys = [
+            "list_models",
+            "fresh",
+            "resume",
+            "preprocessing",
+            "in_channels",
+        ]
 
     def _sanitize_yaml_value(val: Any) -> Any:
         if isinstance(val, Path):

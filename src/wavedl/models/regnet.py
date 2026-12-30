@@ -69,7 +69,8 @@ except ImportError:
     RegNet_Y_8GF_Weights = None
     REGNET_AVAILABLE = False
 
-from wavedl.models.base import BaseModel
+from wavedl.models._pretrained_utils import make_batchnorm_singleton_safe
+from wavedl.models.base import BaseModel, validate_dropout_rate
 from wavedl.models.registry import register_model
 
 
@@ -116,7 +117,7 @@ class RegNetBase(BaseModel):
             freeze_backbone: Freeze backbone for fine-tuning (default: False)
             regression_hidden: Hidden units in regression head (default: 256)
         """
-        super().__init__(in_shape, out_size)
+        super().__init__(in_shape, out_size, in_channels=kwargs.get("in_channels"))
 
         if not REGNET_AVAILABLE:
             raise ImportError(
@@ -139,13 +140,14 @@ class RegNetBase(BaseModel):
                 )
         if (
             isinstance(regression_hidden, bool)
-            or not isinstance(regression_hidden, Integral)
+            or not isinstance(regression_hidden, (int, Integral))
             or regression_hidden <= 0
         ):
             raise ValueError(
                 f"regression_hidden must be a positive integer, got {regression_hidden!r}"
             )
         regression_hidden = int(regression_hidden)
+        dropout_rate = validate_dropout_rate(dropout_rate)
 
         self.pretrained = pretrained
         self.dropout_rate = dropout_rate
@@ -170,6 +172,7 @@ class RegNetBase(BaseModel):
 
         # Adapt first conv for single-channel input (3× memory savings vs expand)
         self._adapt_input_channels()
+        make_batchnorm_singleton_safe(self.backbone)
 
         # Optionally freeze backbone for fine-tuning (after adaptation so new conv is frozen too)
         if freeze_backbone:

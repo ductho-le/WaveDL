@@ -553,6 +553,86 @@ class TestGetLR:
         optimizer = torch.optim.SGD(model.parameters(), lr=0.1)
         scheduler = torch.optim.lr_scheduler.StepLR(optimizer, step_size=1, gamma=0.5)
 
+        optimizer.step()
         scheduler.step()
         lr = get_lr(optimizer)
         assert lr == pytest.approx(0.05)
+
+
+class TestConfigAliasesAndSaveRoundtrip:
+    """Regression tests for GUI/CLI YAML alias parity (M38) and save_config roundtrip."""
+
+    def test_legacy_nested_yaml_aliases_merge_and_validate(self, tmp_path):
+        import sys
+
+        from wavedl.train import parse_args
+        from wavedl.utils.config import (
+            load_config,
+            merge_config_with_args,
+            validate_config,
+        )
+
+        old_argv = sys.argv
+        try:
+            sys.argv = ["train.py"]
+            _, parser = parse_args()
+        finally:
+            sys.argv = old_argv
+
+        cfg_path = tmp_path / "legacy.yaml"
+        cfg_path.write_text(
+            "model:\n  name: resnet18\n"
+            "loss:\n  type: huber\n"
+            "optimizer:\n  name: sgd\n"
+            "scheduler:\n  type: cosine\n",
+            encoding="utf-8",
+        )
+        raw = load_config(cfg_path)
+        assert validate_config(raw, parser=parser) == []
+        args = merge_config_with_args(
+            raw, parser.parse_args([]), parser=parser, ignore_unknown=False, argv=[]
+        )
+        assert args.model == "resnet18"
+        assert args.loss == "huber"
+        assert args.optimizer == "sgd"
+        assert args.scheduler == "cosine"
+
+        # Also cover the *_name / *_type companion aliases
+        cfg_path2 = tmp_path / "legacy2.yaml"
+        cfg_path2.write_text(
+            "loss:\n  name: mae\noptimizer:\n  type: adam\nscheduler:\n  name: step\n",
+            encoding="utf-8",
+        )
+        raw2 = load_config(cfg_path2)
+        assert validate_config(raw2, parser=parser) == []
+        args2 = merge_config_with_args(
+            raw2, parser.parse_args([]), parser=parser, ignore_unknown=False, argv=[]
+        )
+        assert args2.loss == "mae"
+        assert args2.optimizer == "adam"
+        assert args2.scheduler == "step"
+
+    def test_save_config_excludes_runtime_injected_attributes(self, tmp_path):
+        import sys
+
+        from wavedl.train import parse_args
+        from wavedl.utils.config import load_config, save_config, validate_config
+
+        old_argv = sys.argv
+        try:
+            sys.argv = ["train.py"]
+            args, parser = parse_args()
+        finally:
+            sys.argv = old_argv
+
+        args.preprocessing = {
+            "input_transform": "none",
+            "input_range": None,
+            "log_k": 1.0,
+            "target_scaling": "standard",
+            "target_range": None,
+        }
+        args.in_channels = 1
+        out_path = save_config(args, tmp_path / "effective.yaml")
+        reloaded = load_config(out_path)
+        assert validate_config(reloaded, parser=parser) == []

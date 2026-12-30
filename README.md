@@ -34,7 +34,7 @@
 
 ## <img src="https://raw.githubusercontent.com/ductho-le/WaveDL/main/logos/icons/waves.svg" width="24" height="24" align="absmiddle" alt=""> What is WaveDL?
 
-WaveDL is a **deep learning framework** built for **wave-based inverse problems** — from ultrasonic NDE and geophysics to biomedical tissue characterization. It provides a robust, scalable training pipeline for mapping multi-dimensional data (1D/2D/3D) to physical quantities or dense 2D property fields.
+WaveDL is a **deep learning framework** built for **wave-based inverse problems** across ultrasonic NDE, geophysics, and biomedical tissue characterization. It trains 1D, 2D, and 3D neural networks to map wave measurements to physical parameters or dense 2D property fields.
 
 ```
 Input: Waveforms, spectrograms, B-scans, dispersion curves, ...
@@ -42,13 +42,13 @@ Input: Waveforms, spectrograms, B-scans, dispersion curves, ...
 Output: Material properties, defect dimensions, elasticity/velocity maps, ...
 ```
 
-The framework handles the engineering challenges of large-scale deep learning — big datasets, distributed training, and HPC deployment — so you can focus on the science, not the infrastructure.
+The framework handles large datasets, distributed multi-GPU training, and HPC job workflows so experiments stay focused on wave physics and model design.
 
-**Built for researchers who need:**
-- <img src="https://raw.githubusercontent.com/ductho-le/WaveDL/main/logos/icons/regression.svg" width="18" height="18" align="absmiddle" alt=""> Vector and dense 2D regression with reproducibility and fair benchmarking
-- <img src="https://raw.githubusercontent.com/ductho-le/WaveDL/main/logos/icons/gpu-cluster.svg" width="18" height="18" align="absmiddle" alt=""> Seamless multi-GPU training on HPC clusters
+**Core capabilities:**
+- <img src="https://raw.githubusercontent.com/ductho-le/WaveDL/main/logos/icons/regression.svg" width="18" height="18" align="absmiddle" alt=""> Vector and dense 2D regression with reproducible splits and fair benchmarking
+- <img src="https://raw.githubusercontent.com/ductho-le/WaveDL/main/logos/icons/gpu-cluster.svg" width="18" height="18" align="absmiddle" alt=""> Multi-GPU DDP training on workstations and HPC clusters
 - <img src="https://raw.githubusercontent.com/ductho-le/WaveDL/main/logos/icons/hard-drive.svg" width="18" height="18" align="absmiddle" alt=""> Memory-efficient handling of large-scale datasets
-- <img src="https://raw.githubusercontent.com/ductho-le/WaveDL/main/logos/icons/plug.svg" width="18" height="18" align="absmiddle" alt=""> Easy integration of custom model architectures
+- <img src="https://raw.githubusercontent.com/ductho-le/WaveDL/main/logos/icons/plug.svg" width="18" height="18" align="absmiddle" alt=""> Simple integration of custom model architectures
 
 ---
 
@@ -62,9 +62,9 @@ The framework handles the engineering challenges of large-scale deep learning �
 <img src="https://raw.githubusercontent.com/ductho-le/WaveDL/main/logos/icons/zap.svg" width="20" height="20" align="absmiddle" alt=""> **Dataset Caching**
 
 Prepare data for repeated training:
-- Memory-mapped training caches
-- Chunked HDF5 and MATLAB v7.3 preprocessing
-- NPZ loading and cross-validation require host memory
+- Memory-mapped caches (`data_metadata.json`)
+- Lazy HDF5, MATLAB v7.3, and paired-shard `.txt` streaming
+- Lazy sparse-NPZ and HDF5/MAT cross-validation
 
 </td>
 <td width="50%" valign="top">
@@ -182,7 +182,9 @@ cd /path/to/your/project
 wavedl-gui
 ```
 
-Opens a bundled, zero-dependency local web workspace at `http://127.0.0.1:7860` (loopback-only by default; pass `--allow-remote` if intentionally binding a non-loopback `--host`) to edit `./config.yaml`, browse local files, run `wavedl-train` with live logs, and evaluate or export ONNX models via `wavedl-test`. Use `wavedl-gui --port 8080 --no-browser` with SSH port forwarding for remote servers (`python -m wavedl.gui` also works).
+This command starts a bundled, zero-dependency local web workspace at `http://127.0.0.1:7860`. Running `python -m wavedl.gui` launches the same server. Use the workspace to edit `./config.yaml`, browse files, run `wavedl-train` with live logs, and evaluate or export ONNX models with `wavedl-test`.
+
+By default, `wavedl-gui` binds only to loopback `127.0.0.1`. On remote servers, keep the loopback listener with `wavedl-gui --port 8080 --no-browser` and connect over SSH port forwarding. Non-loopback `--host` binds require `--allow-remote`, and wildcard binds on `0.0.0.0` or `::` also require explicit `--allowed-hosts <host1,host2>` to enforce `Host` and `Origin` checks. Under `--allow-remote`, `wavedl-gui` prints a session token in the terminal instead of embedding it in HTML, and the browser prompts for that token before calling API routes. Pass `--restrict-workspace` to confine file browsing, YAML reads and writes, path keys inside launched training configs, and file-path `import_modules` on `/api/test/start` to the launch directory.
 
 #### Training
 
@@ -232,7 +234,7 @@ wavedl-test --checkpoint results/best_checkpoint --data_path test_data.npz \
   --export onnx --export_path model.onnx
 ```
 
-Model architecture, `model_kwargs`, and saved input/target preprocessing are restored automatically from checkpoint metadata. Console output reports physical-unit R², Pearson r, RMSE, and MAE (plus relative L2 error for dense 2D fields); `--data_path` also accepts `.txt` paired-shard manifests, `--param_names` customizes labels, `--no_tf32` enforces strict FP32, and `--input_channels 1` overrides detection for shallow 3D volumes (e.g., `8×128×128`).
+Model architecture, `model_kwargs`, and saved preprocessing settings are restored automatically from checkpoint metadata. Console output reports physical-unit R², Pearson r, RMSE, and MAE, plus relative L2 error for dense 2D fields. The `--plot_format` option defaults to `png` and also supports `pdf`, `svg`, `eps`, and `tiff`. `--data_path` reads `.txt` paired-shard manifests too; `--param_names` sets output labels. Use `--no_tf32` for full FP32 math without TF32, and pass `--input_channels 1` to override shape inference for shallow 3D volumes such as `8×128×128`.
 
 <details>
 <summary><a id="dense-2d-field-regression"></a><b>Dense 2D Field Options, <code>--model_kwargs</code> &amp; Checkpoint Compatibility</b></summary>
@@ -278,9 +280,14 @@ wavedl-test --checkpoint field_run/best_checkpoint --data_path field_data.npz \
   --param_names property --save_predictions --plot --output_dir field_results
 ```
 
-- **Memory & storage:** Dense decoders require more GPU memory (start with `--batch_size 1–8`) and write `target_data_cache.dat` (`~N × C × H_out × W_out × 4` bytes) under `--output_dir` or `--cache_dir`.
-- **Scope:** Supervised dense inversion learns direct mappings from paired data (usable directly or as an initial model for iterative FWI; an iterative wave-equation solver is not part of WaveDL).
-- **Compatibility:** Resume checks verify matching target normalization and `model_kwargs`. Unversioned legacy Mamba/ViM checkpoints predating the selective-scan fix are rejected explicitly; retrain with `--fresh`.
+- **Memory & storage:** Dense decoders use more GPU memory, so start with `--batch_size 1–8`. They write `target_data_cache.dat` (`~N × C × H_out × W_out × 4` bytes) under `--output_dir` or `--cache_dir`.
+- **Scope:** Supervised dense inversion learns mappings from paired data. Those predictions work on their own or as a starting model for iterative FWI, since WaveDL does not include a wave-equation solver.
+- **Checkpoint compatibility & model notes:**
+  - Resume checks verify matching target normalization and `model_kwargs`. Legacy v1.x `.pkl` checkpoints, scalers, and cache metadata are rejected by default and require explicit `--allow_pickle`; `--fresh` archives legacy `.pkl` checkpoint directories without unpickling them.
+  - **S4D v2** (`s4d_small`, `s4d`, `s4d_large`): Uses zero-order hold discretization `B_bar = (exp(dt * A) - 1) / A` with per-channel `log_dt` of shape `(d_model, 1)`. A non-zero normal bias with `std=0.1` on `input_proj` keeps gradients stable on zero-padded pulse arrivals. The `s4d_version` buffer keeps existing v1 checkpoints loadable with v1 math.
+  - **Mamba & Vision Mamba** (`mamba_1d`, `vim_tiny`, `vim_small`, `vim_base`): Accepts `chunk_size` in `--model_kwargs` with default `256` to bound associative-scan memory on long sequences. Unversioned legacy checkpoints predating the selective-scan fix are rejected explicitly; retrain with `--fresh`.
+  - **MaxViT** (`maxvit_tiny`, `maxvit_small`, `maxvit_base`): Rounds inputs up to multiples of its native size: `224`, `384`, or `512`. Because `timm` scales attention windows linearly with image size, inputs larger than the native grid trigger a warning for quadratic memory and compute growth in spatial area.
+  - **Singleton-safe normalization**: `compute_num_groups()` caps `GroupNorm` groups at `C // 2` for `C > 1` so tiny grids do not collapse to `InstanceNorm`. BatchNorm-based backbones also wrap BatchNorm layers with `SingletonSafeBatchNorm1d`, `SingletonSafeBatchNorm2d`, and `SingletonSafeBatchNorm3d` so single-sample training passes on `1×1` feature maps do not fail.
 
 </details>
 
@@ -486,9 +493,9 @@ table above when selecting a model.
 | **Mamba** — State Space Model |||
 | `mamba_1d` | 3.4M | 1D |
 | **S4D** — Diagonal Structured State Space |||
-| `s4d_small` | 0.8M | 1D |
-| `s4d` | 3.2M | 1D |
-| `s4d_large` | 11M | 1D |
+| `s4d_small` | 0.10M | 1D |
+| `s4d` | 0.60M | 1D |
+| `s4d_large` | 2.91M | 1D |
 | **Vision Mamba (ViM)** — 2D Mamba |||
 | `vim_tiny` | 6.6M | 2D |
 | `vim_small` | 51.1M | 2D |
@@ -631,10 +638,10 @@ print(f'\n✓ All {len(urls) + len(timm_models)} pretrained weight files cached!
 | `--output_dir` | `.` | Output directory for checkpoints |
 | `--cache_dir` | `None` | Optional shared directory for dataset caches (defaults to `--output_dir`) |
 | `--selection_metric` | `loss` | Select checkpoints by configured loss or normalized `mse`; CV supports `loss` |
-| `--allow_pickle` | `False` | Opt in to loading trusted legacy NPZ object arrays |
+| `--allow_pickle` | `False` | Opt in to trusted legacy NPZ object arrays and legacy v1.x `.pkl` checkpoints, scalers, and cache metadata (new caches write `data_metadata.json`) |
 | `--resume` | `None` | Checkpoint to resume (auto-detected if not set) |
 | `--save_every` | `50` | Checkpoint frequency |
-| `--fresh` | `False` | Archive previous training artifacts and start fresh |
+| `--fresh` | `False` | Archive previous training artifacts (including legacy `.pkl` runs without unpickling) or clear CV fold state and start fresh |
 | `--single_channel` | `False` | Confirm data is single-channel (for shallow 3D volumes like `(8, 128, 128)`) |
 
 </details>
@@ -646,7 +653,7 @@ print(f'\n✓ All {len(urls) + len(timm_models)} pretrained weight files cached!
 |----------|---------|-------------|
 | `--compile` | `False` | Enable `torch.compile` (recommended for long runs) |
 | `--precision` | `bf16` | Mixed precision mode (`bf16`, `fp16`, `no`) |
-| `--no_tf32` | `False` | Disable matmul and cuDNN TF32 for strict FP32 execution |
+| `--no_tf32` | `False` | Disable matmul and cuDNN TF32 for full FP32 execution |
 | `--wandb` | `False` | Enable W&B logging |
 | `--wandb_watch` | `False` | Enable W&B gradient watching (adds overhead) |
 | `--project_name` | `DL-Training` | W&B project name |
@@ -771,7 +778,7 @@ wavedl-train --model cnn --scheduler multistep --milestones "100,200,300"
 <details>
 <summary><b>Cross-Validation</b></summary>
 
-For robust model evaluation, simply add the `--cv` flag:
+Add `--cv <K>` to run K-fold cross-validation:
 
 ```bash
 # 5-fold cross-validation
@@ -784,10 +791,14 @@ wavedl-train --model unet_field --cv 5 --data_path field_data.npz \
 # Stratified CV for unbalanced vector targets
 wavedl-train --model cnn --cv 5 --cv_stratify --loss huber --epochs 100
 
-# Full configuration
-wavedl-train --model cnn --cv 5 --cv_stratify \
+# Full configuration with torch.compile
+wavedl-train --model cnn --cv 5 --cv_stratify --compile \
     --loss huber --optimizer adamw --scheduler cosine \
     --output_dir ./cv_results
+
+# Parallel single-fold CV (e.g., SLURM job array with WAVEDL_CV_FOLD=1..5)
+WAVEDL_CV_FOLD=1 wavedl-train --model cnn --cv 5 --data_path train_data.npz \
+    --compile --output_dir ./cv_results
 ```
 
 | Argument | Default | Description |
@@ -797,17 +808,19 @@ wavedl-train --model cnn --cv 5 --cv_stratify \
 | `--cv_bins` | `10` | Number of bins for stratified CV |
 
 **Output:**
-- `cv_summary.json`: Aggregated metrics (mean ± std)
-- `cv_results.csv`: Per-fold detailed results
-- `fold_*/`: Individual fold models and scalers
+- `cv_summary.json`: Aggregated physical-unit metrics across folds: mean ± std for R², MAE, RMSE, MAPE, and validation loss
+- `cv_results.csv`: Per-fold detailed metrics with per-target R², MAE, RMSE, and MAPE
+- `fold_*/`: Per-fold `model.pth`, `scaler.json`, `training_meta.json`, `history.csv`, `fold_results.json`, and temporary `resume_state.pt` while training is in progress
 
-Dense field CV can require substantial host memory because folds are currently
-materialized in memory. Do not combine it with `--cv_stratify`; use smaller
-datasets/batches or run separate held-out experiments for very large field maps.
-CV preserves custom loss weights, Huber delta, and pretrained initialization.
-Physical constraints and gradient accumulation require standard training; CV
-rejects these options instead of silently ignoring them. CV runs in one process
-and currently selects folds using the configured loss (`--selection_metric loss`).
+**Resumption, Preemption & Parallel Folds:**
+CV resumes automatically at both fold and epoch boundaries. Completed folds write `fold_results.json` atomically after saving `model.pth`, `scaler.json`, `training_meta.json`, and `history.csv`. Every 5 epochs, `resume_state.pt` saves model, optimizer, scheduler, `GradScaler`, and PyTorch/CUDA/NumPy RNG states and reloads safely with `weights_only=True`. Both `fold_results.json` and `resume_state.pt` store a configuration and split fingerprint so mismatched reruns fail fast; pass `--fresh` to clear existing fold files and restart CV.
+
+On POSIX clusters, `SIGUSR1` saves `resume_state.pt` at the next epoch boundary or stops before starting the next fold, then exits with code `75` so schedulers such as SLURM can requeue the job. Parallel fold jobs share `--output_dir` by setting `WAVEDL_CV_FOLD=1..K`. Atomic writes prevent file conflicts. Deterministic 0-based `seed + fold` seeding keeps parallel folds identical to sequential CV, and the final job writes `cv_summary.json` and `cv_results.csv` once all folds finish.
+
+**Memory, Performance & Scope:**
+On-disk HDF5 and dense MATLAB v7.3 inputs stream lazily per sample across DataLoader workers instead of copying full folds into host RAM. NPZ archives holding 1-D object arrays of per-sample sparse matrices stay sparse via `keep_sparse=True` and densify on the fly per sample. Dense NPZ arrays, legacy MAT v5/v7 files, and target arrays still load into host memory. On CUDA, `--compile` compiles fold models using fold- and PID-isolated Triton and Inductor caches, and 2D inputs automatically use `channels_last` memory format.
+
+CV preserves custom loss weights, Huber delta, `model_kwargs`, and pretrained initialization. It runs in a single process and selects checkpoints by configured loss (`--selection_metric loss`). Do not combine `--cv_stratify` with dense 2D fields, and use standard training when physical constraints or gradient accumulation are needed.
 
 </details>
 
