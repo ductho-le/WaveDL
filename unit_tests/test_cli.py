@@ -1521,3 +1521,395 @@ class TestAuditRegressions:
         assert out.shape == (3, 2, 8, 8)
         assert torch.allclose(out[:, 0], torch.full((3, 8, 8), 12.0))
         assert torch.allclose(out[:, 1], torch.full((3, 8, 8), 23.0))
+
+
+# ==============================================================================
+# LAUNCHER PROCESS LIFECYCLE & DIRECT SINGLE-GPU LAUNCH TESTS
+# ==============================================================================
+class TestLauncherProcessLifecycle:
+    """Tests for direct single-GPU launch, multi-GPU accelerate launch, and tree teardown."""
+
+    def test_single_gpu_launches_train_directly_without_accelerate(self, monkeypatch):
+        """Single-process runs bypass accelerate.commands.launch to avoid middleman signal bugs."""
+        from types import SimpleNamespace
+
+        from wavedl import launcher
+
+        captured: list[list[str]] = []
+
+        def fake_run(cmd, **kwargs):
+            captured.append(cmd)
+            return SimpleNamespace(returncode=0)
+
+        monkeypatch.setattr(launcher, "setup_environment", lambda: None)
+        monkeypatch.setattr(launcher.subprocess, "run", fake_run)
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            [
+                "wavedl-train",
+                "--num_gpus",
+                "1",
+                "--model",
+                "cnn",
+                "--precision",
+                "fp16",
+                "--epochs",
+                "5",
+            ],
+        )
+
+        assert launcher.main() == 0
+        assert captured == [
+            [
+                sys.executable,
+                "-m",
+                "wavedl.train",
+                "--model",
+                "cnn",
+                "--epochs",
+                "5",
+                "--precision",
+                "fp16",
+            ]
+        ]
+
+    @pytest.mark.parametrize(
+        ("extra_args", "expected_flag"),
+        [
+            (["--num_gpus", "2"], "--multi_gpu"),
+            (
+                [
+                    "--num_gpus",
+                    "1",
+                    "--num_machines",
+                    "2",
+                    "--main_process_ip",
+                    "10.0.0.1",
+                ],
+                "--num_machines=2",
+            ),
+            (
+                ["--num_gpus", "1", "--dynamo_backend", "inductor"],
+                "--dynamo_backend=inductor",
+            ),
+        ],
+    )
+    def test_multi_gpu_multinode_or_dynamo_uses_accelerate_launch(
+        self, monkeypatch, extra_args, expected_flag
+    ):
+        """Multi-GPU, multi-node, and dynamo runs still route through accelerate.commands.launch."""
+        from types import SimpleNamespace
+
+        from wavedl import launcher
+
+        captured: list[list[str]] = []
+
+        def fake_run(cmd, **kwargs):
+            captured.append(cmd)
+            return SimpleNamespace(returncode=0)
+
+        monkeypatch.setattr(launcher, "setup_environment", lambda: None)
+        monkeypatch.setattr(launcher.subprocess, "run", fake_run)
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            ["wavedl-train", *extra_args, "--model", "cnn", "--precision", "no"],
+        )
+
+        assert launcher.main() == 0
+        cmd = captured[0]
+        assert cmd[:3] == [sys.executable, "-m", "accelerate.commands.launch"]
+        assert expected_flag in cmd
+        assert "--mixed_precision=no" in cmd
+        assert cmd[-4:] == ["--model", "cnn", "--precision", "no"]
+        assert "-m" in cmd[3:]
+        assert "wavedl.train" in cmd
+
+    def test_posix_process_tree_escalation_signals_descendants_without_self_pgrp(
+        self, monkeypatch
+    ):
+        """POSIX teardown signals child and descendants without signaling launcher's own pgrp."""
+        from wavedl import launcher
+
+        killed: list[tuple[int, int]] = []
+        killed_pgids: list[tuple[int, int]] = []
+
+        class _FakeProc:
+            pid = 2000
+
+            def poll(self):
+                return 0
+
+            def terminate(self):
+                pass
+
+            def kill(self):
+                pass
+
+        monkeypatch.setattr(launcher.sys, "platform", "linux")
+        monkeypatch.setattr(launcher.signal, "SIGKILL", 9, raising=False)
+        monkeypatch.setattr(
+            launcher, "_posix_descendant_pids", lambda pid: [2001, 2002]
+        )
+        monkeypatch.setattr(launcher.os, "getpgrp", lambda: 1000, raising=False)
+        monkeypatch.setattr(
+            launcher.os,
+            "getpgid",
+            lambda pid: 2002 if pid == 2002 else 1000,
+            raising=False,
+        )
+        monkeypatch.setattr(
+            launcher.os,
+            "killpg",
+            lambda pgid, sig: killed_pgids.append((pgid, sig)),
+            raising=False,
+        )
+        monkeypatch.setattr(
+            launcher.os,
+            "kill",
+            lambda pid, sig: killed.append((pid, sig)),
+        )
+
+        launcher._terminate_process_tree(_FakeProc(), force=True)
+
+        # Separate descendant pgrp signaled, launcher's own pgrp (1000) never signaled
+        assert killed_pgids == [(2002, 9)]
+        assert killed == [(2002, 9), (2001, 9), (2000, 9)]
+
+    def test_launcher_sigterm_escalates_via_process_tree_teardown(self, monkeypatch):
+        """SIGTERM handler must break out of proc.wait() and invoke process-tree teardown."""
+        import signal
+
+        from wavedl import launcher
+
+        tree_calls: list[bool] = []
+        registered: dict[int, object] = {}
+
+        class _FakeProc:
+            pid = 99999
+
+            def __init__(self):
+                self.wait_calls = 0
+                self._done = False
+
+            def poll(self):
+                return 0 if self._done else None
+
+            def wait(self, timeout=None):
+                self.wait_calls += 1
+                if self.wait_calls == 1:
+                    handler = registered[signal.SIGTERM]
+                    assert callable(handler)
+                    handler(signal.SIGTERM, None)
+                self._done = True
+                return 143
+
+        fake_proc = _FakeProc()
+
+        def fake_terminate_tree(proc, *, force, job=None):
+            tree_calls.append(force)
+
+        def fake_signal(sig, handler):
+            registered[sig] = handler
+            return signal.SIG_DFL
+
+        monkeypatch.setattr(launcher.signal, "signal", fake_signal)
+        monkeypatch.setattr(launcher, "_terminate_process_tree", fake_terminate_tree)
+        monkeypatch.setattr(launcher, "setup_environment", lambda: None)
+        monkeypatch.setattr(launcher.subprocess, "Popen", lambda cmd: fake_proc)
+        monkeypatch.setattr(
+            sys, "argv", ["wavedl-train", "--num_gpus", "1", "--model", "cnn"]
+        )
+
+        code = launcher.main()
+        assert code == 143
+        assert tree_calls == [False]
+
+    @pytest.mark.skipif(
+        sys.platform != "win32", reason="Windows-only process-tree test"
+    )
+    def test_windows_process_tree_teardown_kills_grandchild_workers(self):
+        """Both Win32 Job Object (even after leader exits) and taskkill /F /T kill grandchildren."""
+        import ctypes
+        import ctypes.wintypes as wt
+        import subprocess
+        import time
+
+        from wavedl.launcher import _terminate_process_tree, _WindowsJobObject
+
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.OpenProcess.argtypes = [wt.DWORD, wt.BOOL, wt.DWORD]
+        k32.OpenProcess.restype = wt.HANDLE
+        k32.GetExitCodeProcess.argtypes = [wt.HANDLE, ctypes.POINTER(wt.DWORD)]
+        k32.GetExitCodeProcess.restype = wt.BOOL
+        k32.CloseHandle.argtypes = [wt.HANDLE]
+        k32.CloseHandle.restype = wt.BOOL
+
+        def _is_alive(pid: int) -> bool:
+            h = k32.OpenProcess(0x1000, False, pid)
+            if not h:
+                return False
+            code = wt.DWORD()
+            ok = k32.GetExitCodeProcess(h, ctypes.byref(code))
+            k32.CloseHandle(h)
+            return bool(ok and code.value == 259)
+
+        # 1) Dead-leader case: parent spawns grandchild and exits; Job Object reaps grandchild
+        dead_leader_script = (
+            "import subprocess, sys, time; "
+            "time.sleep(0.15); "
+            "c = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)']); "
+            "print(c.pid, flush=True); "
+            "sys.exit(0)"
+        )
+        job = _WindowsJobObject()
+        proc1 = subprocess.Popen(
+            [sys.executable, "-c", dead_leader_script],
+            stdout=subprocess.PIPE,
+            text=True,
+        )
+        assert job.assign(proc1) is True
+        assert proc1.stdout is not None
+        gc1_pid = int(proc1.stdout.readline().strip())
+        proc1.wait(timeout=5)
+        assert _is_alive(gc1_pid) is True
+        assert job.terminate() is True
+        job.close()
+        deadline = time.monotonic() + 3.0
+        while _is_alive(gc1_pid) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert _is_alive(gc1_pid) is False
+
+        # 2) Fallback taskkill /F /T path (job=None): kills both live child and grandchild
+        live_tree_script = (
+            "import subprocess, sys, time; "
+            "c = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)']); "
+            "print(c.pid, flush=True); "
+            "time.sleep(30)"
+        )
+        proc2 = subprocess.Popen(
+            [sys.executable, "-c", live_tree_script],
+            stdout=subprocess.PIPE,
+            text=True,
+        )
+        try:
+            assert proc2.stdout is not None
+            gc2_pid = int(proc2.stdout.readline().strip())
+            assert _is_alive(gc2_pid) is True
+            _terminate_process_tree(proc2, force=True, job=None)
+            proc2.wait(timeout=5)
+            deadline = time.monotonic() + 3.0
+            while _is_alive(gc2_pid) and time.monotonic() < deadline:
+                time.sleep(0.05)
+            assert _is_alive(gc2_pid) is False
+        finally:
+            if proc2.poll() is None:
+                proc2.kill()
+
+    @pytest.mark.skipif(sys.platform != "win32", reason="Windows CTRL_BREAK_EVENT test")
+    def test_windows_ctrl_break_waits_for_emergency_checkpoint(self, tmp_path):
+        """Live Windows CTRL_BREAK_EVENT must save interrupted_checkpoint before launcher exits."""
+        import signal
+        import subprocess
+        import time
+
+        data_npz = tmp_path / "train.npz"
+        rng = np.random.default_rng(42)
+        np.savez(
+            data_npz,
+            input_train=rng.normal(size=(32, 32)).astype(np.float32),
+            output_train=rng.normal(size=(32, 2)).astype(np.float32),
+        )
+        out_dir = tmp_path / "run"
+
+        env = os.environ.copy()
+        env["ACCELERATE_USE_CPU"] = "true"
+        env["PYTHONUNBUFFERED"] = "1"
+        src_root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "src"))
+        env["PYTHONPATH"] = (
+            src_root + os.pathsep + env["PYTHONPATH"]
+            if env.get("PYTHONPATH")
+            else src_root
+        )
+
+        proc = subprocess.Popen(
+            [
+                sys.executable,
+                "-m",
+                "wavedl.launcher",
+                "--num_gpus",
+                "1",
+                "--model",
+                "cnn",
+                "--data_path",
+                str(data_npz),
+                "--output_dir",
+                str(out_dir),
+                "--epochs",
+                "500",
+                "--batch_size",
+                "2",
+                "--workers",
+                "0",
+                "--precision",
+                "no",
+                "--save_every",
+                "0",
+                "--patience",
+                "500",
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            env=env,
+            creationflags=subprocess.CREATE_NEW_PROCESS_GROUP,
+        )
+        try:
+            assert proc.stdout is not None
+            started = False
+            deadline = time.monotonic() + 30.0
+            output_lines: list[str] = []
+            while time.monotonic() < deadline:
+                line = proc.stdout.readline()
+                if not line:
+                    break
+                output_lines.append(line)
+                if "1    |" in line or "Ep   |" in line:
+                    started = True
+                    break
+            assert started, f"Training did not start:\n{''.join(output_lines)}"
+
+            proc.send_signal(signal.CTRL_BREAK_EVENT)
+            remaining_out, _ = proc.communicate(timeout=25.0)
+            rc = proc.returncode
+            # Emergency checkpoint must already be published at the exact moment launcher exits
+            ckpt_weights = out_dir / "interrupted_checkpoint" / "model_weights.pth"
+            full_log = "".join(output_lines) + (remaining_out or "")
+            assert rc == 143, f"Expected rc=143, got {rc}:\n{full_log}"
+            assert ckpt_weights.is_file(), (
+                "interrupted_checkpoint was missing when launcher exited after "
+                f"CTRL_BREAK_EVENT:\n{full_log}"
+            )
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=5)
+
+    def test_hpo_input_channels_help_matches_train(self):
+        """HPO --input_channels help string must match train.py's --single_channel guidance."""
+        from pathlib import Path
+
+        hpo_src = (
+            Path(__file__).resolve().parents[1] / "src" / "wavedl" / "hpo.py"
+        ).read_text(encoding="utf-8")
+        expected_help = (
+            "Channels-first 2D input channel count; "
+            "use --single_channel for shallow 3D volumes"
+        )
+        assert expected_help in hpo_src
+        assert "or shallow 3D volumes" not in hpo_src.replace(
+            "use --single_channel for shallow 3D volumes", ""
+        )

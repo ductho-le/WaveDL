@@ -562,38 +562,6 @@ def _rescale_accumulation_window(
     return False
 
 
-def _finalize_accumulation_window(
-    model: torch.nn.Module,
-    samples: int,
-    nonfinite: torch.Tensor,
-    nominal_batch_size: int,
-    accelerator: Accelerator,
-) -> bool:
-    """Validate and rescale one optimizer update's accumulated gradients."""
-    stats = torch.stack(
-        [
-            torch.as_tensor(samples, device=accelerator.device, dtype=torch.int64),
-            nonfinite.to(dtype=torch.int64),
-        ]
-    )
-    total, nonfinite_count = accelerator.reduce(stats, reduction="sum").tolist()
-    if nonfinite_count:
-        raise FloatingPointError("Training loss is non-finite; training aborted.")
-    expected = (
-        accelerator.num_processes
-        * accelerator.gradient_accumulation_steps
-        * nominal_batch_size
-    )
-    if total != expected:
-        accelerator.unscale_gradients()
-        factor = expected / total
-        for parameter in model.parameters():
-            if parameter.grad is not None:
-                parameter.grad.mul_(factor)
-        return True
-    return False
-
-
 def _archive_previous_run(output_dir):
     """Keep old artifacts recoverable while preventing stale auto-resume state."""
     import re
@@ -1254,6 +1222,31 @@ def _broadcast_rank0_error(
         raise error
 
 
+def _sync_ddp_error(error: BaseException | None, accelerator, context: str) -> None:
+    """Synchronize any-rank exception across all DDP ranks before a barrier."""
+    num_processes = getattr(accelerator, "num_processes", 1)
+    if (
+        isinstance(num_processes, int)
+        and num_processes > 1
+        and dist.is_available()
+        and dist.is_initialized()
+    ):
+        local_err = f"{type(error).__name__}: {error}" if error is not None else None
+        gathered: list[str | None] = [None] * num_processes
+        dist.all_gather_object(gathered, local_err)
+        first_failure = next(
+            ((rank, msg) for rank, msg in enumerate(gathered) if msg is not None),
+            None,
+        )
+        if first_failure is not None:
+            if error is not None:
+                raise error
+            failed_rank, msg = first_failure
+            raise RuntimeError(f"Rank {failed_rank} failed while {context}: {msg}")
+    elif error is not None:
+        raise error
+
+
 def _save_best_checkpoint(
     accelerator,
     model,
@@ -1289,9 +1282,14 @@ def _save_best_checkpoint(
     _broadcast_rank0_error(prep_error, accelerator, "preparing best checkpoint staging")
     wait_for_everyone(accelerator)
 
+    state_error: BaseException | None = None
     try:
         with suppress_accelerate_logging():
             accelerator.save_state(staging_dir, safe_serialization=False)
+    except BaseException as exc:
+        state_error = exc
+    try:
+        _sync_ddp_error(state_error, accelerator, "saving best checkpoint state")
     except BaseException:
         if accelerator.is_main_process:
             shutil.rmtree(staging_dir, ignore_errors=True)
@@ -1376,9 +1374,16 @@ def _save_periodic_checkpoint(
     )
     wait_for_everyone(accelerator)
 
+    state_error: BaseException | None = None
     try:
         with suppress_accelerate_logging():
             accelerator.save_state(staging_dir, safe_serialization=False)
+    except BaseException as exc:
+        state_error = exc
+    try:
+        _sync_ddp_error(
+            state_error, accelerator, f"saving periodic checkpoint {ckpt_name} state"
+        )
     except BaseException:
         if accelerator.is_main_process:
             shutil.rmtree(staging_dir, ignore_errors=True)
@@ -2443,18 +2448,23 @@ def _run_training(args, accelerator):
         cache_dir=effective_cache_dir,
         expected_scaler=resume_scaler,
     )
-    if (
-        accelerator.is_main_process
-        and scaler is not None
-        and os.path.abspath(effective_cache_dir) != os.path.abspath(args.output_dir)
-    ):
-        save_scaler(scaler, args.output_dir)
-
-    # Compute dataset content fingerprints on rank 0 and broadcast so checkpoint
-    # saves and resume validation guard both training and validation datasets.
+    # Save scaler to output_dir (when using separate cache_dir) and compute dataset
+    # fingerprints on rank 0, syncing any I/O error before broadcast_object_list.
+    setup_io_error: BaseException | None = None
     run_fingerprints: dict[str, Any] = {}
     if accelerator.is_main_process:
-        run_fingerprints = _compute_run_data_fingerprints(args)
+        try:
+            separate_cache = os.path.abspath(effective_cache_dir) != os.path.abspath(
+                args.output_dir
+            )
+            if scaler is not None and separate_cache:
+                save_scaler(scaler, args.output_dir)
+            run_fingerprints = _compute_run_data_fingerprints(args)
+        except BaseException as exc:
+            setup_io_error = exc
+    _broadcast_rank0_error(
+        setup_io_error, accelerator, "saving scaler and computing dataset fingerprints"
+    )
     if accelerator.num_processes > 1 and dist.is_available() and dist.is_initialized():
         fp_sync = [run_fingerprints]
         dist.broadcast_object_list(fp_sync, src=0)
@@ -2481,23 +2491,29 @@ def _run_training(args, accelerator):
     # Initialize WandB after auto-resume completion check & data loading (so
     # completed runs don't spawn empty trackers and in_channels is recorded),
     # and BEFORE wandb.watch() / torch.compile().
-    if accelerator.is_main_process and args.wandb and WANDB_AVAILABLE:
-        wandb_cfg = {k: v for k, v in vars(args).items() if not k.startswith("_")}
-        accelerator.init_trackers(
-            project_name=args.project_name,
-            config=wandb_cfg,
-            init_kwargs={"wandb": {"name": args.run_name or f"{args.model}_run"}},
+    if args.wandb and WANDB_AVAILABLE:
+        tracker_error: BaseException | None = None
+        if accelerator.is_main_process:
+            try:
+                wandb_cfg = {
+                    k: v for k, v in vars(args).items() if not k.startswith("_")
+                }
+                accelerator.init_trackers(
+                    project_name=args.project_name,
+                    config=wandb_cfg,
+                    init_kwargs={
+                        "wandb": {"name": args.run_name or f"{args.model}_run"}
+                    },
+                )
+                # Optional WandB model watching (opt-in due to overhead on large models)
+                if args.wandb_watch:
+                    wandb.watch(model, log="gradients", log_freq=100)
+                    logger.info("   📊 WandB gradient watching enabled")
+            except BaseException as exc:
+                tracker_error = exc
+        _broadcast_rank0_error(
+            tracker_error, accelerator, "initializing WandB trackers"
         )
-
-    # Optional WandB model watching (opt-in due to overhead on large models)
-    if (
-        args.wandb
-        and args.wandb_watch
-        and WANDB_AVAILABLE
-        and accelerator.is_main_process
-    ):
-        wandb.watch(model, log="gradients", log_freq=100)
-        logger.info("   📊 WandB gradient watching enabled")
 
     # Torch 2.0 compilation (requires compatible Triton on GPU)
     if args.compile:
@@ -2703,10 +2719,19 @@ def _run_training(args, accelerator):
                 if saved_fp_mode is not None and saved_fp_mode != run_fingerprints.get(
                     "data_fingerprint_mode"
                 ):
+                    fp_error: BaseException | None = None
                     if accelerator.is_main_process:
-                        compare_fps = _compute_run_data_fingerprints(
-                            args, mode=saved_fp_mode
-                        )
+                        try:
+                            compare_fps = _compute_run_data_fingerprints(
+                                args, mode=saved_fp_mode
+                            )
+                        except BaseException as exc:
+                            fp_error = exc
+                    _broadcast_rank0_error(
+                        fp_error,
+                        accelerator,
+                        "recomputing dataset fingerprints for resume",
+                    )
                     if (
                         accelerator.num_processes > 1
                         and dist.is_available()
@@ -2887,8 +2912,17 @@ def _run_training(args, accelerator):
                 else:
                     logger.info(f"   ✅ Loaded {len(history)} epochs from history")
             # Remove stale completion flag only after resume validation succeeds
+            flag_rm_error: BaseException | None = None
             if accelerator.is_main_process and os.path.exists(complete_flag_path):
-                os.remove(complete_flag_path)
+                try:
+                    os.remove(complete_flag_path)
+                except FileNotFoundError:
+                    pass
+                except BaseException as exc:
+                    flag_rm_error = exc
+            _broadcast_rank0_error(
+                flag_rm_error, accelerator, "removing stale training_complete.flag"
+            )
             wait_for_everyone(accelerator)
         else:
             raise FileNotFoundError(f"Checkpoint not found: {args.resume}")
@@ -3077,7 +3111,7 @@ def _run_training(args, accelerator):
                                 # skip optimizer.step(), back off scale, and reset state.
                                 grad_scaler.update(
                                     max(
-                                        1.0,
+                                        1e-4,
                                         grad_scaler.get_scale()
                                         * grad_scaler.get_backoff_factor(),
                                     )
@@ -3382,10 +3416,15 @@ def _run_training(args, accelerator):
                 )
                 if accelerator.is_main_process:
                     # Also save CSV atomically on best model (ensures progress is saved)
-                    _atomic_to_csv(
-                        pd.DataFrame(history),
-                        os.path.join(args.output_dir, "training_history.csv"),
-                    )
+                    try:
+                        _atomic_to_csv(
+                            pd.DataFrame(history),
+                            os.path.join(args.output_dir, "training_history.csv"),
+                        )
+                    except Exception as csv_err:
+                        logger.warning(
+                            f"⚠️  Could not update training_history.csv after best checkpoint: {csv_err}"
+                        )
 
                     # Deferred cleanup: now that a fresh checkpoint exists,
                     # it's safe to remove the consumed interrupted checkpoint.
@@ -3436,10 +3475,15 @@ def _run_training(args, accelerator):
                         logger.info("   🗑️  Cleaned up consumed interrupted checkpoint")
 
                     # Save CSV atomically with each checkpoint
-                    _atomic_to_csv(
-                        pd.DataFrame(history),
-                        os.path.join(args.output_dir, "training_history.csv"),
-                    )
+                    try:
+                        _atomic_to_csv(
+                            pd.DataFrame(history),
+                            os.path.join(args.output_dir, "training_history.csv"),
+                        )
+                    except Exception as csv_err:
+                        logger.warning(
+                            f"⚠️  Could not update training_history.csv after {ckpt_name}: {csv_err}"
+                        )
 
             # DDP-safe early stopping
             should_stop = (
@@ -3451,11 +3495,16 @@ def _run_training(args, accelerator):
                         f"🛑 Early stopping at epoch {epoch + 1} (patience={args.patience})"
                     )
                     # Create completion flag to prevent auto-resume
-                    with open(
-                        os.path.join(args.output_dir, "training_complete.flag"), "w"
-                    ) as f:
-                        f.write(
-                            f"Training completed via early stopping at epoch {epoch + 1}\n"
+                    try:
+                        with open(
+                            os.path.join(args.output_dir, "training_complete.flag"), "w"
+                        ) as f:
+                            f.write(
+                                f"Training completed via early stopping at epoch {epoch + 1}\n"
+                            )
+                    except OSError as flag_err:
+                        logger.warning(
+                            f"⚠️  Could not write training_complete.flag: {flag_err}"
                         )
                 break
 
@@ -3552,9 +3601,16 @@ def _run_training(args, accelerator):
         # Create completion flag to prevent auto-resume on re-run
         if accelerator.is_main_process:
             if not os.path.exists(complete_flag_path):
-                with open(complete_flag_path, "w") as f:
-                    f.write(f"Training completed normally after {args.epochs} epochs\n")
-                logger.info(f"✅ Training completed after {args.epochs} epochs")
+                try:
+                    with open(complete_flag_path, "w") as f:
+                        f.write(
+                            f"Training completed normally after {args.epochs} epochs\n"
+                        )
+                except OSError as flag_err:
+                    logger.warning(
+                        f"⚠️  Could not write training_complete.flag: {flag_err}"
+                    )
+            logger.info(f"✅ Training completed after {args.epochs} epochs")
 
     finally:
         if prev_sigterm_handler is not None:

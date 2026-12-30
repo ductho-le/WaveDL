@@ -40,9 +40,229 @@ import sys
 import tempfile
 import threading
 from pathlib import Path
+from typing import Any
 
 
 _ORIG_SUBPROCESS_RUN = subprocess.run
+
+
+class _TerminationSignal(BaseException):
+    """Internal control-flow exception raised when SIGTERM arrives."""
+
+
+class _WindowsJobObject:
+    """Best-effort Win32 Job Object for reliable process-tree teardown."""
+
+    def __init__(self) -> None:
+        self._handle: int | None = None
+        self._k32: Any = None
+        if sys.platform != "win32":
+            return
+        try:
+            import ctypes
+            import ctypes.wintypes as wt
+
+            class _IoCounters(ctypes.Structure):
+                _fields_ = [
+                    ("ReadOperationCount", ctypes.c_uint64),
+                    ("WriteOperationCount", ctypes.c_uint64),
+                    ("OtherOperationCount", ctypes.c_uint64),
+                    ("ReadTransferCount", ctypes.c_uint64),
+                    ("WriteTransferCount", ctypes.c_uint64),
+                    ("OtherTransferCount", ctypes.c_uint64),
+                ]
+
+            class _BasicLimitInfo(ctypes.Structure):
+                _fields_ = [
+                    ("PerProcessUserTimeLimit", ctypes.c_int64),
+                    ("PerJobUserTimeLimit", ctypes.c_int64),
+                    ("LimitFlags", wt.DWORD),
+                    ("MinimumWorkingSetSize", ctypes.c_size_t),
+                    ("MaximumWorkingSetSize", ctypes.c_size_t),
+                    ("ActiveProcessLimit", wt.DWORD),
+                    ("Affinity", ctypes.c_size_t),
+                    ("PriorityClass", wt.DWORD),
+                    ("SchedulingClass", wt.DWORD),
+                ]
+
+            class _ExtendedLimitInfo(ctypes.Structure):
+                _fields_ = [
+                    ("BasicLimitInformation", _BasicLimitInfo),
+                    ("IoInfo", _IoCounters),
+                    ("ProcessMemoryLimit", ctypes.c_size_t),
+                    ("JobMemoryLimit", ctypes.c_size_t),
+                    ("PeakProcessMemoryUsed", ctypes.c_size_t),
+                    ("PeakJobMemoryUsed", ctypes.c_size_t),
+                ]
+
+            k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            k32.CreateJobObjectW.argtypes = [wt.LPVOID, wt.LPCWSTR]
+            k32.CreateJobObjectW.restype = wt.HANDLE
+            k32.SetInformationJobObject.argtypes = [
+                wt.HANDLE,
+                ctypes.c_int,
+                wt.LPVOID,
+                wt.DWORD,
+            ]
+            k32.SetInformationJobObject.restype = wt.BOOL
+            k32.AssignProcessToJobObject.argtypes = [wt.HANDLE, wt.HANDLE]
+            k32.AssignProcessToJobObject.restype = wt.BOOL
+            k32.TerminateJobObject.argtypes = [wt.HANDLE, wt.UINT]
+            k32.TerminateJobObject.restype = wt.BOOL
+            k32.CloseHandle.argtypes = [wt.HANDLE]
+            k32.CloseHandle.restype = wt.BOOL
+
+            handle = k32.CreateJobObjectW(None, None)
+            if not handle:
+                return
+            info = _ExtendedLimitInfo()
+            info.BasicLimitInformation.LimitFlags = 0x2000  # KILL_ON_JOB_CLOSE
+            if not k32.SetInformationJobObject(
+                handle, 9, ctypes.byref(info), ctypes.sizeof(info)
+            ):
+                k32.CloseHandle(handle)
+                return
+            self._k32 = k32
+            self._handle = int(handle)
+        except Exception:
+            self._handle = None
+
+    def assign(self, proc: subprocess.Popen) -> bool:
+        if self._handle is None:
+            return False
+        proc_handle = getattr(proc, "_handle", None)
+        if not isinstance(proc_handle, int):
+            return False
+        try:
+            return bool(self._k32.AssignProcessToJobObject(self._handle, proc_handle))
+        except Exception:
+            return False
+
+    def terminate(self, exit_code: int = 1) -> bool:
+        if self._handle is None:
+            return False
+        try:
+            return bool(self._k32.TerminateJobObject(self._handle, exit_code))
+        except Exception:
+            return False
+
+    def close(self) -> None:
+        handle = self._handle
+        if handle is None:
+            return
+        self._handle = None
+        try:
+            self._k32.CloseHandle(handle)
+        except Exception:
+            pass
+
+
+def _posix_descendant_pids(root_pid: int) -> list[int]:
+    """Return descendant PIDs of ``root_pid`` on POSIX (best-effort)."""
+    children_map: dict[int, list[int]] = {}
+    proc_root = Path("/proc")
+    if proc_root.is_dir():
+        for entry in proc_root.iterdir():
+            if not entry.name.isdigit():
+                continue
+            try:
+                stat = (entry / "stat").read_text(encoding="utf-8", errors="ignore")
+                rparen = stat.rfind(")")
+                if rparen == -1:
+                    continue
+                fields = stat[rparen + 2 :].split()
+                if len(fields) >= 2:
+                    pid = int(entry.name)
+                    ppid = int(fields[1])
+                    children_map.setdefault(ppid, []).append(pid)
+            except (OSError, ValueError):
+                continue
+    else:
+        try:
+            out = _ORIG_SUBPROCESS_RUN(
+                ["ps", "-eo", "pid=,ppid="],
+                capture_output=True,
+                text=True,
+                timeout=5,
+                check=False,
+            ).stdout
+            for line in out.splitlines():
+                parts = line.split()
+                if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
+                    children_map.setdefault(int(parts[1]), []).append(int(parts[0]))
+        except (OSError, subprocess.SubprocessError):
+            return []
+
+    descendants: list[int] = []
+    queue = list(children_map.get(root_pid, ()))
+    seen = {root_pid}
+    while queue:
+        pid = queue.pop(0)
+        if pid in seen:
+            continue
+        seen.add(pid)
+        descendants.append(pid)
+        queue.extend(children_map.get(pid, ()))
+    return descendants
+
+
+def _terminate_process_tree(
+    proc: subprocess.Popen,
+    *,
+    force: bool,
+    job: _WindowsJobObject | None = None,
+) -> None:
+    """Terminate or force-kill ``proc`` and all of its descendants."""
+    pid = getattr(proc, "pid", None)
+    if sys.platform == "win32":
+        terminated_via_job = job is not None and job.terminate()
+        if (not terminated_via_job or proc.poll() is None) and isinstance(pid, int):
+            try:
+                _ORIG_SUBPROCESS_RUN(
+                    ["taskkill", "/F", "/T", "/PID", str(pid)],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=5,
+                    check=False,
+                )
+            except (OSError, subprocess.SubprocessError):
+                pass
+        if proc.poll() is None:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+        return
+
+    sig = signal.SIGKILL if force else signal.SIGTERM
+    if isinstance(pid, int):
+        descendants = _posix_descendant_pids(pid)
+        my_pgrp = os.getpgrp()
+        signaled_pgids: set[int] = set()
+        for target_pid in (pid, *descendants):
+            try:
+                pgid = os.getpgid(target_pid)
+            except OSError:
+                pgid = my_pgrp
+            if pgid != my_pgrp and pgid not in signaled_pgids:
+                signaled_pgids.add(pgid)
+                try:
+                    os.killpg(pgid, sig)
+                except OSError:
+                    pass
+        for target_pid in (*reversed(descendants), pid):
+            try:
+                os.kill(target_pid, sig)
+            except OSError:
+                pass
+    if proc.poll() is None:
+        try:
+            if force:
+                proc.kill()
+            else:
+                proc.terminate()
+        except OSError:
+            pass
 
 
 def detect_gpus() -> int:
@@ -428,45 +648,52 @@ def main() -> int:
     # Keep Accelerate and training precision consistent (both accept the aliases).
     train_args += ["--precision", args.mixed_precision]
 
-    # Build accelerate launch command
-    cmd = [
-        sys.executable,
-        "-m",
-        "accelerate.commands.launch",
-        f"--num_processes={num_gpus * args.num_machines}",
-        f"--num_machines={args.num_machines}",
-        f"--machine_rank={args.machine_rank}",
-        f"--mixed_precision={args.mixed_precision}",
-        f"--dynamo_backend={args.dynamo_backend}",
-    ]
+    if num_gpus == 1 and args.num_machines == 1 and args.dynamo_backend == "no":
+        # Spawn wavedl.train directly for single-process runs. Routing through
+        # accelerate.commands.launch adds a middleman with no SIGBREAK/SIGTERM
+        # forwarding (Intel forrtl aborts it immediately on Windows CTRL_BREAK,
+        # and POSIX SIGTERM kills accelerate while orphaning wavedl.train).
+        cmd = [sys.executable, "-m", "wavedl.train", *train_args]
+    else:
+        # Build accelerate launch command
+        cmd = [
+            sys.executable,
+            "-m",
+            "accelerate.commands.launch",
+            f"--num_processes={num_gpus * args.num_machines}",
+            f"--num_machines={args.num_machines}",
+            f"--machine_rank={args.machine_rank}",
+            f"--mixed_precision={args.mixed_precision}",
+            f"--dynamo_backend={args.dynamo_backend}",
+        ]
 
-    # Explicitly set multi_gpu to suppress accelerate auto-detection warning
-    if num_gpus * args.num_machines > 1:
-        cmd.append("--multi_gpu")
+        # Explicitly set multi_gpu to suppress accelerate auto-detection warning
+        if num_gpus * args.num_machines > 1:
+            cmd.append("--multi_gpu")
 
-    # Select an ephemeral rendezvous port for single-node multi-GPU jobs when
-    # none was specified, avoiding port 29500 collisions on shared HPC nodes.
-    main_process_port = args.main_process_port
-    if (
-        main_process_port is None
-        and num_gpus > 1
-        and args.num_machines == 1
-        and "MASTER_PORT" not in os.environ
-    ):
-        try:
-            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-                sock.bind(("", 0))
-                main_process_port = int(sock.getsockname()[1])
-        except OSError:
-            main_process_port = None
+        # Select an ephemeral rendezvous port for single-node multi-GPU jobs when
+        # none was specified, avoiding port 29500 collisions on shared HPC nodes.
+        main_process_port = args.main_process_port
+        if (
+            main_process_port is None
+            and num_gpus > 1
+            and args.num_machines == 1
+            and "MASTER_PORT" not in os.environ
+        ):
+            try:
+                with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+                    sock.bind(("", 0))
+                    main_process_port = int(sock.getsockname()[1])
+            except OSError:
+                main_process_port = None
 
-    # Add multi-node networking args if specified (required for some clusters)
-    if args.main_process_ip:
-        cmd.append(f"--main_process_ip={args.main_process_ip}")
-    if main_process_port:
-        cmd.append(f"--main_process_port={main_process_port}")
+        # Add multi-node networking args if specified (required for some clusters)
+        if args.main_process_ip:
+            cmd.append(f"--main_process_ip={args.main_process_ip}")
+        if main_process_port:
+            cmd.append(f"--main_process_port={main_process_port}")
 
-    cmd += ["-m", "wavedl.train"] + train_args
+        cmd += ["-m", "wavedl.train", *train_args]
 
     # Create output directory if specified (last --output_dir wins, matching argparse)
     resolved_output_dir: str | None = None
@@ -488,6 +715,13 @@ def main() -> int:
             exit_code = result.returncode
         else:
             proc = subprocess.Popen(cmd)
+            job: _WindowsJobObject | None = None
+            if sys.platform == "win32":
+                candidate_job = _WindowsJobObject()
+                if candidate_job.assign(proc):
+                    job = candidate_job
+                else:
+                    candidate_job.close()
             sigterm_received = False
 
             def _terminate_child_gracefully(
@@ -496,27 +730,36 @@ def main() -> int:
                 if proc.poll() is not None:
                     return
                 if send_initial and initial_signal is not None:
-                    try:
-                        proc.send_signal(initial_signal)
-                    except (OSError, ValueError):
+                    if initial_signal == signal.SIGTERM:
+                        _terminate_process_tree(proc, force=False, job=job)
+                    else:
                         try:
-                            proc.terminate()
-                        except OSError:
-                            return
+                            proc.send_signal(initial_signal)
+                        except (OSError, ValueError):
+                            _terminate_process_tree(proc, force=False, job=job)
                 try:
                     proc.wait(timeout=30.0)
                     return
-                except (subprocess.TimeoutExpired, KeyboardInterrupt):
+                except (
+                    subprocess.TimeoutExpired,
+                    KeyboardInterrupt,
+                    _TerminationSignal,
+                ):
                     pass
                 if proc.poll() is None:
+                    _terminate_process_tree(proc, force=False, job=job)
                     try:
-                        proc.terminate()
                         proc.wait(timeout=5.0)
-                    except (subprocess.TimeoutExpired, KeyboardInterrupt, OSError):
+                    except (
+                        subprocess.TimeoutExpired,
+                        KeyboardInterrupt,
+                        _TerminationSignal,
+                        OSError,
+                    ):
                         pass
                 if proc.poll() is None:
+                    _terminate_process_tree(proc, force=True, job=job)
                     try:
-                        proc.kill()
                         proc.wait(timeout=5.0)
                     except (subprocess.TimeoutExpired, OSError):
                         pass
@@ -534,11 +777,7 @@ def main() -> int:
                     # so the graceful wait path gives train.py up to 30s to save an
                     # emergency checkpoint instead of immediately calling terminate().
                     raise KeyboardInterrupt("Received SIGBREAK")
-                if _proc_running():
-                    try:
-                        proc.terminate()
-                    except OSError:
-                        pass
+                raise _TerminationSignal("Received SIGTERM")
 
             in_main_thread = threading.current_thread() is threading.main_thread()
             prev_sigterm = (
@@ -555,6 +794,9 @@ def main() -> int:
                 exit_code = proc.wait()
                 if sigterm_received and exit_code == 0:
                     exit_code = 143
+            except _TerminationSignal:
+                _terminate_child_gracefully(signal.SIGTERM, send_initial=True)
+                exit_code = 143
             except KeyboardInterrupt:
                 print(
                     "\n\n⚠️  Training interrupted by user — waiting for checkpoint save..."
@@ -567,6 +809,8 @@ def main() -> int:
             finally:
                 if _proc_running():
                     _terminate_child_gracefully(signal.SIGTERM)
+                if job is not None:
+                    job.close()
                 if prev_sigterm is not None:
                     signal.signal(signal.SIGTERM, prev_sigterm)
                 if prev_sigbreak is not None and hasattr(signal, "SIGBREAK"):

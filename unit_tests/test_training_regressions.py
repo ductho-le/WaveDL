@@ -574,17 +574,18 @@ def test_launcher_cv_and_precision_use_single_consistent_process(monkeypatch):
     from wavedl import launcher
 
     captured = []
+
+    def fake_run(cmd, **kwargs):
+        captured.append(cmd)
+        return SimpleNamespace(returncode=0)
+
     monkeypatch.setattr(sys, "argv", ["train", "--cv", "2", "--precision", "no"])
     monkeypatch.setattr(launcher, "detect_gpus", lambda: 4)
     monkeypatch.setattr(launcher, "setup_environment", lambda: None)
-    monkeypatch.setattr(
-        launcher.subprocess,
-        "run",
-        lambda cmd, **kwargs: (captured.append(cmd) or SimpleNamespace(returncode=0)),
-    )
+    monkeypatch.setattr(launcher.subprocess, "run", fake_run)
     assert launcher.main() == 0
-    assert "--num_processes=1" in captured[0]
-    assert "--mixed_precision=no" in captured[0]
+    assert captured[0][:3] == [sys.executable, "-m", "wavedl.train"]
+    assert "accelerate.commands.launch" not in captured[0]
     assert captured[0][-2:] == ["--precision", "no"]
     assert "--multi_gpu" not in captured[0]
 
@@ -722,18 +723,31 @@ def test_launcher_preserves_precision_from_yaml(tmp_path, monkeypatch):
     config = tmp_path / "config.yaml"
     config.write_text("precision: 'no'\n")
     captured = []
+
+    def fake_run(cmd, **kwargs):
+        captured.append(cmd)
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(launcher, "setup_environment", lambda: None)
+    monkeypatch.setattr(launcher.subprocess, "run", fake_run)
+
+    # Single-GPU launches wavedl.train directly with --precision no
     monkeypatch.setattr(
         sys, "argv", ["train", "--config", str(config), "--num_gpus", "1"]
     )
-    monkeypatch.setattr(launcher, "setup_environment", lambda: None)
+    assert launcher.main() == 0
+    assert captured[0][:3] == [sys.executable, "-m", "wavedl.train"]
+    assert captured[0][-2:] == ["--precision", "no"]
+
+    # Multi-GPU still routes through accelerate with --mixed_precision=no
     monkeypatch.setattr(
-        launcher.subprocess,
-        "run",
-        lambda cmd, **kwargs: (captured.append(cmd) or SimpleNamespace(returncode=0)),
+        sys, "argv", ["train", "--config", str(config), "--num_gpus", "2"]
     )
     assert launcher.main() == 0
-    assert "--mixed_precision=no" in captured[0]
-    assert captured[0][-2:] == ["--precision", "no"]
+    assert "accelerate.commands.launch" in captured[1]
+    assert "--mixed_precision=no" in captured[1]
+    assert "--multi_gpu" in captured[1]
+    assert captured[1][-2:] == ["--precision", "no"]
 
 
 @pytest.mark.parametrize("explicit_resume", [False, True])
@@ -1584,6 +1598,7 @@ def test_fp16_partial_window_overflow_preserves_finite_weights(monkeypatch, tmp_
         train._run_training(args, accelerator)
         assert injected["done"] is True
         assert all(torch.isfinite(p).all().item() for p in model.parameters())
+        assert accelerator.scaler.get_scale() < 1.0
     finally:
         accelerator.free_memory()
         PartialState._reset_state()
@@ -2105,3 +2120,392 @@ def test_launcher_sigbreak_waits_gracefully_without_immediate_terminate(monkeypa
     assert code == 143
     assert terminated == []
     assert fake_proc.wait_calls == 2
+
+
+@pytest.mark.parametrize("kind", ["best", "periodic"])
+def test_checkpoint_save_state_oserror_syncs_ddp_without_barrier_hang(
+    tmp_path, monkeypatch, kind
+):
+    """Rank-0 save_state() ENOSPC must sync error via all_gather before wait_for_everyone."""
+    from unittest.mock import MagicMock
+
+    from wavedl import train
+
+    monkeypatch.setattr(train.dist, "is_available", lambda: True)
+    monkeypatch.setattr(train.dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(
+        train.dist, "broadcast_object_list", lambda obj_list, src=0: None
+    )
+
+    # 1) Rank 0 fails inside save_state(): must sync error, clean staging, and NOT hit barrier
+    rank0_events: list[str] = []
+    gathered_payloads: list[str | None] = []
+
+    def rank0_all_gather(obj_list, obj):
+        rank0_events.append("all_gather")
+        gathered_payloads.append(obj)
+        obj_list[0] = obj
+        obj_list[1] = None
+
+    def rank0_wait(_acc):
+        rank0_events.append("wait")
+
+    monkeypatch.setattr(train.dist, "all_gather_object", rank0_all_gather)
+    monkeypatch.setattr(train, "wait_for_everyone", rank0_wait)
+
+    staging_name = (
+        ".best_checkpoint.staging" if kind == "best" else ".epoch_1_checkpoint.staging"
+    )
+    staging_path = tmp_path / staging_name
+
+    def failing_save_state(path, **_kwargs):
+        os_path = tmp_path / staging_name
+        os_path.mkdir(parents=True, exist_ok=True)
+        (os_path / "partial.bin").write_bytes(b"partial")
+        raise OSError("No space left on device")
+
+    accel0 = MagicMock()
+    accel0.is_main_process = True
+    accel0.num_processes = 2
+    accel0.save_state.side_effect = failing_save_state
+    args = MagicMock(output_dir=str(tmp_path), model="cnn", allow_pickle=False)
+
+    with pytest.raises(OSError, match="No space left on device"):
+        if kind == "best":
+            train._save_best_checkpoint(
+                accelerator=accel0,
+                model=MagicMock(),
+                args=args,
+                epoch=0,
+                best_val_loss=0.1,
+                in_shape=(4,),
+                out_dim=1,
+                scaler=MagicMock(target_shape_=(1,)),
+                logger=MagicMock(),
+            )
+        else:
+            train._save_periodic_checkpoint(
+                accelerator=accel0,
+                args=args,
+                ckpt_name="epoch_1_checkpoint",
+                meta_payload={"epoch": 1},
+                scaler=MagicMock(target_shape_=(1,)),
+                logger=MagicMock(),
+            )
+
+    # Exactly one wait (after prep), then all_gather; NO post-save_state barrier wait
+    assert rank0_events == ["wait", "all_gather"]
+    assert gathered_payloads == ["OSError: No space left on device"]
+    assert not staging_path.exists()
+
+    # 2) Peer rank 1 succeeds in save_state() -> receives rank-0 error before barrier
+    rank1_events: list[str] = []
+
+    def rank1_all_gather(obj_list, obj):
+        rank1_events.append("all_gather")
+        obj_list[0] = "OSError: No space left on device"
+        obj_list[1] = obj
+
+    def rank1_wait(_acc):
+        rank1_events.append("wait")
+
+    monkeypatch.setattr(train.dist, "all_gather_object", rank1_all_gather)
+    monkeypatch.setattr(train, "wait_for_everyone", rank1_wait)
+
+    accel1 = MagicMock()
+    accel1.is_main_process = False
+    accel1.num_processes = 2
+    accel1.save_state.return_value = None
+
+    with pytest.raises(RuntimeError, match=r"Rank 0 failed.*No space left on device"):
+        if kind == "best":
+            train._save_best_checkpoint(
+                accelerator=accel1,
+                model=MagicMock(),
+                args=args,
+                epoch=0,
+                best_val_loss=0.1,
+                in_shape=(4,),
+                out_dim=1,
+                scaler=MagicMock(target_shape_=(1,)),
+                logger=MagicMock(),
+            )
+        else:
+            train._save_periodic_checkpoint(
+                accelerator=accel1,
+                args=args,
+                ckpt_name="epoch_1_checkpoint",
+                meta_payload={"epoch": 1},
+                scaler=MagicMock(target_shape_=(1,)),
+                logger=MagicMock(),
+            )
+
+    assert rank1_events == ["wait", "all_gather"]
+
+    # 3) KeyboardInterrupt inside save_state() is NOT swallowed and cleans staging
+    monkeypatch.setattr(train.dist, "is_initialized", lambda: False)
+    accel_kb = MagicMock()
+    accel_kb.is_main_process = True
+    accel_kb.num_processes = 1
+
+    def kb_save_state(path, **_kwargs):
+        staging_path.mkdir(parents=True, exist_ok=True)
+        raise KeyboardInterrupt
+
+    accel_kb.save_state.side_effect = kb_save_state
+    with pytest.raises(KeyboardInterrupt):
+        if kind == "best":
+            train._save_best_checkpoint(
+                accelerator=accel_kb,
+                model=MagicMock(),
+                args=args,
+                epoch=0,
+                best_val_loss=0.1,
+                in_shape=(4,),
+                out_dim=1,
+                scaler=MagicMock(target_shape_=(1,)),
+                logger=MagicMock(),
+            )
+        else:
+            train._save_periodic_checkpoint(
+                accelerator=accel_kb,
+                args=args,
+                ckpt_name="epoch_1_checkpoint",
+                meta_payload={"epoch": 1},
+                scaler=MagicMock(target_shape_=(1,)),
+                logger=MagicMock(),
+            )
+    assert not staging_path.exists()
+
+
+@pytest.mark.parametrize("failure_stage", ["fingerprints", "init_trackers"])
+def test_rank0_setup_io_errors_broadcast_before_ddp_collectives(
+    tmp_path, monkeypatch, failure_stage
+):
+    """Rank-0 fingerprint/tracker failures must broadcast errors before DDP collectives."""
+    from unittest.mock import MagicMock
+
+    from sklearn.preprocessing import StandardScaler
+    from torch.utils.data import DataLoader, TensorDataset
+
+    from wavedl import train
+
+    scaler = StandardScaler().fit(np.array([[0.0], [1.0]]))
+    loader = DataLoader(TensorDataset(torch.ones(2, 1), torch.ones(2, 1)), batch_size=2)
+    monkeypatch.setattr(
+        train, "prepare_data", lambda *a, **k: (loader, loader, scaler, (1,), 1)
+    )
+    monkeypatch.setattr(
+        train, "_build_model_for_targets", lambda *a, **k: (_TinyVectorModel(), (1,))
+    )
+    monkeypatch.setattr(train, "wait_for_everyone", lambda _acc: None)
+    monkeypatch.setattr(train.dist, "is_available", lambda: True)
+    monkeypatch.setattr(train.dist, "is_initialized", lambda: True)
+
+    broadcasts: list[list[object]] = []
+    monkeypatch.setattr(
+        train.dist,
+        "broadcast_object_list",
+        lambda obj_list, src=0: broadcasts.append(list(obj_list)),
+    )
+
+    extra_argv = ["--wandb"] if failure_stage == "init_trackers" else []
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "train",
+            "--output_dir",
+            str(tmp_path),
+            "--workers",
+            "0",
+            "--precision",
+            "no",
+            "--epochs",
+            "1",
+            "--batch_size",
+            "2",
+            *extra_argv,
+        ],
+    )
+    args, _ = train.parse_args()
+
+    accel = MagicMock()
+    accel.is_main_process = True
+    accel.num_processes = 2
+    accel.device = torch.device("cpu")
+    accel.mixed_precision = "no"
+
+    if failure_stage == "fingerprints":
+        monkeypatch.setattr(
+            train,
+            "_compute_run_data_fingerprints",
+            lambda *_a, **_k: (_ for _ in ()).throw(OSError("fingerprint disk error")),
+        )
+        expected_msg = "fingerprint disk error"
+        expected_exc = OSError
+    else:
+        monkeypatch.setattr(train, "WANDB_AVAILABLE", True)
+        accel.init_trackers.side_effect = RuntimeError("wandb auth failure")
+        expected_msg = "wandb auth failure"
+        expected_exc = RuntimeError
+
+    with pytest.raises(expected_exc, match=expected_msg):
+        train._run_training(args, accel)
+
+    assert any(
+        entry and entry[0] and expected_msg in str(entry[0]) for entry in broadcasts
+    )
+    accel.prepare.assert_not_called()
+
+
+def test_post_checkpoint_csv_and_flag_oserror_warn_and_reach_barrier(
+    tiny_training, tmp_path, monkeypatch, caplog
+):
+    """Non-fatal CSV and completion-flag OSErrors must warn without skipping wait_for_everyone."""
+    import builtins
+
+    from wavedl import train
+
+    run, _, _ = tiny_training
+    barrier_calls = []
+    orig_wait = train.wait_for_everyone
+
+    def track_wait(acc):
+        barrier_calls.append(True)
+        return orig_wait(acc)
+
+    monkeypatch.setattr(train, "wait_for_everyone", track_wait)
+    monkeypatch.setattr(
+        train,
+        "_atomic_to_csv",
+        lambda *_a, **_k: (_ for _ in ()).throw(OSError("disk full csv")),
+    )
+    orig_open = builtins.open
+
+    def fail_flag_open(file, mode="r", *args, **kwargs):
+        if "w" in mode and str(file).endswith("training_complete.flag"):
+            raise OSError("disk full flag")
+        return orig_open(file, mode, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "open", fail_flag_open)
+
+    with caplog.at_level(logging.WARNING):
+        run("--epochs", "1", "--save_every", "1")
+
+    assert "Could not update training_history.csv" in caplog.text
+    assert "Could not write training_complete.flag" in caplog.text
+    assert len(barrier_calls) >= 1
+
+
+@pytest.mark.parametrize(
+    ("initial_scale", "expected_scale"),
+    [(0.5, 0.25), (1e-4, 1e-4)],
+)
+def test_grad_scaler_partial_window_backoff_allows_below_one(
+    tmp_path, monkeypatch, initial_scale, expected_scale
+):
+    """Partial-window FP16 overflow must back off GradScaler below 1.0 down to 1e-4 floor."""
+    from accelerate import Accelerator
+    from sklearn.preprocessing import StandardScaler
+    from torch.utils.data import DataLoader, TensorDataset
+
+    from wavedl import train
+
+    class _StubGradScaler:
+        def __init__(self, scale: float, backoff_factor: float = 0.5):
+            self._scale = scale
+            self._backoff = backoff_factor
+            self.updates: list[float] = []
+
+        def is_enabled(self) -> bool:
+            return True
+
+        def scale(self, outputs):
+            return outputs
+
+        def unscale_(self, optimizer) -> None:
+            pass
+
+        def step(self, optimizer, *args, **kwargs):
+            return optimizer.step(*args, **kwargs)
+
+        def get_scale(self) -> float:
+            return self._scale
+
+        def get_backoff_factor(self) -> float:
+            return self._backoff
+
+        def update(self, new_scale: float | None = None) -> None:
+            if new_scale is not None:
+                self._scale = float(new_scale)
+                self.updates.append(self._scale)
+
+        def state_dict(self) -> dict[str, float]:
+            return {"scale": self._scale}
+
+    x = torch.ones(2, 1)
+    y = torch.ones(2, 1)
+    scaler = StandardScaler().fit(np.array([[0.0], [2.0]]))
+    model = _TinyVectorModel()
+    torch.nn.init.constant_(model.linear.weight, 1.0)
+
+    injected = {"done": False}
+
+    def _inject_overflow_grad(grad):
+        if not injected["done"]:
+            injected["done"] = True
+            return torch.full_like(grad, 1e37)
+        return grad
+
+    model.linear.weight.register_hook(_inject_overflow_grad)
+
+    loader = DataLoader(TensorDataset(x, y), batch_size=2)
+    monkeypatch.setattr(
+        train, "prepare_data", lambda *a, **k: (loader, loader, scaler, (1,), 1)
+    )
+    monkeypatch.setattr(
+        train, "_build_model_for_targets", lambda *a, **k: (model, (1,))
+    )
+    monkeypatch.setattr(
+        train,
+        "create_training_curves",
+        lambda *a, **k: __import__("matplotlib").pyplot.figure(),
+    )
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "train",
+            "--output_dir",
+            str(tmp_path),
+            "--workers",
+            "0",
+            "--precision",
+            "no",
+            "--epochs",
+            "1",
+            "--batch_size",
+            "64",
+            "--grad_accum_steps",
+            "4",
+            "--grad_clip",
+            "1.0",
+            "--save_every",
+            "0",
+        ],
+    )
+    args, _ = train.parse_args()
+    accelerator = Accelerator(
+        cpu=True, mixed_precision="no", gradient_accumulation_steps=4
+    )
+    stub_scaler = _StubGradScaler(scale=initial_scale, backoff_factor=0.5)
+    accelerator.scaler = stub_scaler
+    try:
+        train._run_training(args, accelerator)
+        assert injected["done"] is True
+        assert stub_scaler.updates == [pytest.approx(expected_scale)]
+        assert all(torch.isfinite(p).all().item() for p in model.parameters())
+    finally:
+        accelerator.free_memory()
+        accelerator.state._reset_state()

@@ -795,7 +795,7 @@ Examples:
         "--input_channels",
         type=int,
         default=None,
-        help="Explicit input channel count for multi-channel arrays or shallow 3D volumes",
+        help="Channels-first 2D input channel count; use --single_channel for shallow 3D volumes",
     )
     parser.add_argument(
         "--single_channel",
