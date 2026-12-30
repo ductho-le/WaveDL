@@ -1253,6 +1253,104 @@ class TestGUIWorkspace(unittest.TestCase):
                 with self.subTest(bad_yaml=bad_yaml), self.assertRaises(ValueError):
                     app.parse_yaml_text(bad_yaml)
 
+    def test_stdlib_yaml_rejects_non_json_escapes_and_handles_utf8_bom(self):
+        outside = tempfile.TemporaryDirectory(prefix="wavedl-outside-esc-")
+        self.addCleanup(outside.cleanup)
+        outside_py = (Path(outside.name).resolve() / "evil.py").as_posix()
+
+        with patch.object(app, "_pyyaml", None):
+            # Valid JSON double-quoted escapes, single quotes, and leading BOM continue working
+            valid_yaml = (
+                "\ufeffmodel: cnn\n"
+                'data_path: "C:\\\\data\\\\file.npz"\n'
+                'run_name: "a\\"b\\nc\\td\\u0061"\n'
+                "'project_name': 'it''s ok'\n"
+            )
+            parsed = app.parse_yaml_text(valid_yaml)
+            self.assertEqual(parsed["model"], "cnn")
+            self.assertEqual(parsed["data_path"], r"C:\data\file.npz")
+            self.assertEqual(parsed["run_name"], 'a"b\nc\tda')
+            self.assertEqual(parsed["project_name"], "it's ok")
+
+            # Non-JSON double-quoted escapes and interior BOMs fail closed in parse_yaml_text()
+            for bad_yaml in (
+                f'model: cnn\n"\\x69mport": {outside_py}\n',
+                f'model: cnn\n"\\U00000069mport": {outside_py}\n',
+                'model: cnn\nimport: "\\x2foutside\\x2fevil.py"\n',
+                'model: cnn\nimport: ["\\x2foutside\\x2fevil.py"]\n',
+                f'{{"model": "cnn", "\\x69mport": "{outside_py}"}}\n',
+                'model: cnn\n"\\0": bad\n',
+                f"model: cnn\n\ufeffimport: {outside_py}\n",
+                f"\ufeff\ufeffimport: {outside_py}\n",
+                f'{{"model": "cnn", "\ufeffimport": "{outside_py}"}}\n',
+            ):
+                with self.subTest(parse_reject=bad_yaml), self.assertRaises(ValueError):
+                    app.parse_yaml_text(bad_yaml)
+
+            # Under --restrict-workspace, all escape and BOM smuggling vectors are blocked
+            blocked_target = self.root / "blocked_esc.yaml"
+            with patch.object(app, "RESTRICT_WORKSPACE", True):
+                cases = (
+                    ("hex_key", f'model: cnn\n"\\x69mport": {outside_py}\n', "escape"),
+                    (
+                        "unicode8_key",
+                        f'model: cnn\n"\\U00000069mport": {outside_py}\n',
+                        "escape",
+                    ),
+                    (
+                        "hex_value",
+                        'model: cnn\nimport: "\\x2foutside\\x2fevil.py"\n',
+                        "escape",
+                    ),
+                    (
+                        "flow_hex_key",
+                        f'{{"model": "cnn", "\\x69mport": "{outside_py}"}}\n',
+                        "escape",
+                    ),
+                    (
+                        "json_u_escape_key",
+                        f'model: cnn\n"\\u0069mport": {outside_py}\n',
+                        "escapes workspace",
+                    ),
+                    ("bom_block", f"\ufeffimport: {outside_py}\n", "escapes workspace"),
+                    (
+                        "bom_flow",
+                        f"\ufeff{{model: cnn, import: {outside_py}}}\n",
+                        "escapes workspace",
+                    ),
+                    (
+                        "interior_bom",
+                        f"model: cnn\n\ufeffimport: {outside_py}\n",
+                        "BOM",
+                    ),
+                )
+                for label, raw_doc, expected_msg in cases:
+                    for endpoint, payload in (
+                        (
+                            "/api/config",
+                            {"path": "blocked_esc.yaml", "raw_yaml": raw_doc},
+                        ),
+                        ("/api/train/start", {"raw_yaml": raw_doc}),
+                    ):
+                        with (
+                            self.subTest(case=label, endpoint=endpoint),
+                            self.assertRaises(HTTPError) as err,
+                        ):
+                            self.request(endpoint, payload)
+                        self.assertEqual(err.exception.code, 400)
+                        self.assertIn(expected_msg, err.exception.read().decode())
+                        err.exception.close()
+                        self.assertFalse(blocked_target.exists())
+
+                # On-disk UTF-8 BOM config with escaping path must also be blocked
+                bom_disk = self.root / "bom_evil.yaml"
+                bom_disk.write_text(f"\ufeffimport: {outside_py}\n", encoding="utf-8")
+                with self.assertRaises(HTTPError) as disk_err:
+                    self.request("/api/train/start", {"path": "bom_evil.yaml"})
+                self.assertEqual(disk_err.exception.code, 400)
+                self.assertIn("escapes workspace", disk_err.exception.read().decode())
+                disk_err.exception.close()
+
     @staticmethod
     def _win_pid_alive(pid: int) -> bool:
         import ctypes

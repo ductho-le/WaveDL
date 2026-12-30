@@ -765,6 +765,64 @@ def test_s4d_partial_load_keeps_v2_and_does_not_mutate_state_dict():
     assert kern.log_dt.shape == (8, 4)
 
 
+def test_s4d_failed_load_state_dict_rolls_back_log_dt_resize():
+    """Failed v2<->v1 load_state_dict() must leave log_dt shape/values and flags intact."""
+    from wavedl.models.s4d import S4DKernel
+
+    torch.manual_seed(0)
+    kern = S4DKernel(d_model=8, d_state=4)
+    orig_id = id(kern.log_dt)
+    orig_log_dt = kern.log_dt.detach().clone()
+    orig_grad = torch.ones_like(kern.log_dt)
+    kern.log_dt.grad = orig_grad.clone()
+    v2_sd = {k: v.clone() for k, v in kern.state_dict().items()}
+
+    # 1. Failed v2 <- inferred legacy v1 (mismatched C_real shape) rolls back log_dt
+    bad_inferred_v1 = {
+        k: (v.expand(8, 4).clone() if k == "log_dt" else v.clone())
+        for k, v in v2_sd.items()
+        if k != "s4d_version"
+    }
+    bad_inferred_v1["C_real"] = torch.zeros(8, 99)
+    with pytest.raises(RuntimeError, match="size mismatch"):
+        kern.load_state_dict(bad_inferred_v1, strict=True)
+    assert id(kern.log_dt) == orig_id
+    assert kern.log_dt.shape == (8, 1)
+    assert torch.equal(kern.log_dt.detach(), orig_log_dt)
+    assert kern.log_dt.grad is not None and torch.equal(kern.log_dt.grad, orig_grad)
+    assert kern._legacy_v1 is False
+    assert int(kern.s4d_version.item()) == 2
+
+    # 2. Failed v2 <- explicit legacy v1 (s4d_version=1, mismatched C_real) also rolls back
+    bad_explicit_v1 = dict(bad_inferred_v1)
+    bad_explicit_v1["s4d_version"] = torch.tensor(1, dtype=torch.int64)
+    with pytest.raises(RuntimeError, match="size mismatch"):
+        kern.load_state_dict(bad_explicit_v1, strict=True)
+    assert id(kern.log_dt) == orig_id
+    assert kern.log_dt.shape == (8, 1)
+    assert torch.equal(kern.log_dt.detach(), orig_log_dt)
+    assert kern._legacy_v1 is False
+    assert int(kern.s4d_version.item()) == 2
+
+    # 3. Failed v1 <- v2 reload rolls back to legacy v1 state cleanly
+    good_v1 = {
+        k: (v.expand(8, 4).clone() if k == "log_dt" else v.clone())
+        for k, v in v2_sd.items()
+        if k != "s4d_version"
+    }
+    kern.load_state_dict(good_v1, strict=True)
+    orig_v1_log_dt = kern.log_dt.detach().clone()
+    bad_v2 = {k: v.clone() for k, v in v2_sd.items()}
+    bad_v2["C_real"] = torch.zeros(8, 99)
+    with pytest.raises(RuntimeError, match="size mismatch"):
+        kern.load_state_dict(bad_v2, strict=True)
+    assert id(kern.log_dt) == orig_id
+    assert kern.log_dt.shape == (8, 4)
+    assert torch.equal(kern.log_dt.detach(), orig_v1_log_dt)
+    assert kern._legacy_v1 is True
+    assert int(kern.s4d_version.item()) == 1
+
+
 @pytest.mark.parametrize(
     "model_name", ["fastvit_t8", "fastvit_t12", "fastvit_s12", "fastvit_sa12"]
 )

@@ -139,6 +139,14 @@ class S4DKernel(nn.Module):
         )
         explicit_v2 = ver is not None and ver.numel() == 1 and int(ver.item()) >= 2
 
+        prev_log_dt_data = None
+        prev_log_dt_grad = None
+        prev_version = (
+            int(self.s4d_version.item())
+            if self.s4d_version.device.type != "meta" and self.s4d_version.numel() == 1
+            else None
+        )
+
         if inferred_legacy_v1 or explicit_legacy_v1:
             legacy_log_dt = state_dict.get(log_dt_key)
             if (
@@ -161,6 +169,8 @@ class S4DKernel(nn.Module):
                         UserWarning,
                         stacklevel=2,
                     )
+                prev_log_dt_data = self.log_dt.data
+                prev_log_dt_grad = self.log_dt.grad
                 self.log_dt.data = torch.empty_like(
                     legacy_log_dt,
                     device=self.log_dt.device,
@@ -178,6 +188,8 @@ class S4DKernel(nn.Module):
                 and v2_log_dt.shape != self.log_dt.shape
                 and v2_log_dt.shape == (self.d_model, 1)
             ):
+                prev_log_dt_data = self.log_dt.data
+                prev_log_dt_grad = self.log_dt.grad
                 self.log_dt.data = torch.empty_like(
                     v2_log_dt,
                     device=self.log_dt.device,
@@ -190,15 +202,23 @@ class S4DKernel(nn.Module):
                     self.log_dt.grad = None
 
         err_before = len(error_msgs)
-        super()._load_from_state_dict(
-            state_dict,
-            prefix,
-            local_metadata,
-            strict,
-            missing_keys,
-            unexpected_keys,
-            error_msgs,
-        )
+        try:
+            super()._load_from_state_dict(
+                state_dict,
+                prefix,
+                local_metadata,
+                strict,
+                missing_keys,
+                unexpected_keys,
+                error_msgs,
+            )
+        except Exception:
+            if prev_log_dt_data is not None:
+                self.log_dt.data = prev_log_dt_data
+                self.log_dt.grad = prev_log_dt_grad
+            if prev_version is not None:
+                self.s4d_version.fill_(prev_version)
+            raise
         if len(error_msgs) == err_before:
             if inferred_legacy_v1:
                 self._legacy_v1 = True
@@ -209,6 +229,12 @@ class S4DKernel(nn.Module):
                 self._legacy_v1 = True
             elif explicit_v2:
                 self._legacy_v1 = False
+        else:
+            if prev_log_dt_data is not None:
+                self.log_dt.data = prev_log_dt_data
+                self.log_dt.grad = prev_log_dt_grad
+            if prev_version is not None:
+                self.s4d_version.fill_(prev_version)
 
     # Maximum chunk size along L for kernel computation.
     # Limits peak intermediate memory to chunk_size * d_model * d_state * ~4 tensors.

@@ -455,17 +455,26 @@ def _validate_and_unquote_yaml_key(raw_key: str) -> str:
     return k
 
 
+def _decode_double_quoted_yaml(raw: str) -> str:
+    """Decode a double-quoted YAML scalar via JSON, failing closed on non-JSON escapes."""
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise ValueError(
+            f"Unsupported double-quoted YAML escape without PyYAML: {raw}"
+        ) from exc
+    if not isinstance(parsed, str):
+        raise ValueError(
+            f"Unsupported double-quoted YAML escape without PyYAML: {raw}"
+        )
+    return parsed
+
+
 def _unquote_yaml_key(raw_key: str) -> str:
     """Unquote a YAML mapping key when wrapped in single or double quotes."""
     k = raw_key.strip()
     if k.startswith('"') and k.endswith('"') and len(k) >= 2:
-        try:
-            parsed = json.loads(k)
-            if isinstance(parsed, str):
-                return parsed
-        except Exception:
-            pass
-        return k[1:-1]
+        return _decode_double_quoted_yaml(k)
     if k.startswith("'") and k.endswith("'") and len(k) >= 2:
         return k[1:-1].replace("''", "'")
     return k
@@ -484,13 +493,7 @@ def _parse_yaml_scalar(raw: str) -> Any:
     if val.startswith('"'):
         if not _is_single_quoted_scalar(val, '"'):
             raise ValueError(f"Invalid double-quoted YAML scalar: {val}")
-        try:
-            parsed_str = json.loads(val)
-            if isinstance(parsed_str, str):
-                return parsed_str
-        except Exception:
-            pass
-        return val[1:-1]
+        return _decode_double_quoted_yaml(val)
     if val.startswith("'"):
         if not _is_single_quoted_scalar(val, "'"):
             raise ValueError(f"Invalid single-quoted YAML scalar: {val}")
@@ -588,6 +591,9 @@ def parse_yaml_text(text: str) -> dict[str, Any]:
             raise ValueError("YAML root must be a key-value mapping.")
         return _normalize_yaml_bool_choices(_flatten_yaml_mapping(loaded))
 
+    text = text.removeprefix("\ufeff")
+    if "\ufeff" in text:
+        raise ValueError("Unexpected UTF-8 BOM inside YAML document without PyYAML.")
     cleaned_lines: list[tuple[str, str]] = []
     for raw_line in text.splitlines():
         cleaned = _strip_yaml_comment(raw_line)
