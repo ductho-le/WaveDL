@@ -1700,7 +1700,9 @@ class TestLeakageDetection:
         assert int(scaler_1.n_samples_seen_) == len(fold1_train_idx)
         assert np.all(np.abs(scaler_1.mean_) < 100.0)
         assert np.all(scaler_1.scale_ < 100.0)
-        assert float(np.mean(y[:, 0])) > 1e5  # Full dataset mean is dominated by outliers
+        assert (
+            float(np.mean(y[:, 0])) > 1e5
+        )  # Full dataset mean is dominated by outliers
 
         # Verify every fold's persisted scaler matches its exact train split moments
         for fold_idx, (tr_idx, _va_idx) in enumerate(splits, start=1):

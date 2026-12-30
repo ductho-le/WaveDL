@@ -464,9 +464,7 @@ def _decode_double_quoted_yaml(raw: str) -> str:
             f"Unsupported double-quoted YAML escape without PyYAML: {raw}"
         ) from exc
     if not isinstance(parsed, str):
-        raise ValueError(
-            f"Unsupported double-quoted YAML escape without PyYAML: {raw}"
-        )
+        raise ValueError(f"Unsupported double-quoted YAML escape without PyYAML: {raw}")
     return parsed
 
 
@@ -1416,9 +1414,7 @@ class TrainingManager:
                     def _watch_windows_orphans() -> None:
                         while not stream_done.is_set():
                             if proc.poll() is not None:
-                                deadline = (
-                                    time.monotonic() + self._orphan_grace_timeout
-                                )
+                                deadline = time.monotonic() + self._orphan_grace_timeout
                                 while not stream_done.is_set():
                                     if stop_event is not None and stop_event.is_set():
                                         return

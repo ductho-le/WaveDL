@@ -1188,7 +1188,9 @@ class TestGUIWorkspace(unittest.TestCase):
                 return orig_validate(cfg)
 
             with (
-                patch.object(app, "_validate_workspace_config", side_effect=spy_validate),
+                patch.object(
+                    app, "_validate_workspace_config", side_effect=spy_validate
+                ),
                 self.assertRaises(ValueError),
             ):
                 self.trainer.start(config_path=disk_cfg, yaml_text=None)
@@ -1551,7 +1553,9 @@ class TestGUIWorkspace(unittest.TestCase):
             r"function validateTrainingConfig\(cfg\)\s*\{.*?\n\}", script, re.DOTALL
         )
         self.assertIsNotNone(validate_match)
-        self.assertIn("modelSupportsPretrained(cfg.model) === false", validate_match.group(0))
+        self.assertIn(
+            "modelSupportsPretrained(cfg.model) === false", validate_match.group(0)
+        )
 
         verify_match = re.search(
             r"async function verifyDataPath\(pathStr, generation\)\s*\{.*?\n\}",
