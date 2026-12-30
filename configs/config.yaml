@@ -63,7 +63,7 @@ model: cnn                    # 20+ architecture families (74 variants currently
                               # InversionNet: inversionnet, inversionnet_resize (dense 2D field)
 
 pretrained: false             # Set to true to use pretrained weights (ImageNet / Kinetics-400)
-                              # (effective for pretrained-capable models; ignored otherwise)
+                              # (supported only for pretrained-capable models; rejected otherwise)
 # model_kwargs: {}            # Optional architecture-specific constructor overrides (e.g., {base_channels: 32})
 
 # =============================================================================

@@ -589,6 +589,21 @@ function renderModelGrid() {
   });
 }
 
+function modelSupportsPretrained(name) {
+  const meta = MODEL_CATALOG.find(m => m.name === name);
+  if (!meta) return null;
+  if (meta.cat === "Registered" && meta.pretrained === undefined) return null;
+  return Boolean(meta.pretrained);
+}
+
+function clearUnsupportedPretrained(name) {
+  if (modelSupportsPretrained(name) === false) {
+    state.pretrained = false;
+    const el = document.getElementById("f_pretrained");
+    if (el) el.checked = false;
+  }
+}
+
 function chooseModel(name) {
   const prevModel = state.model;
   state.model = name;
@@ -596,6 +611,8 @@ function chooseModel(name) {
   if (name.endsWith("_pretrained")) {
     state.pretrained = true;
     document.getElementById("f_pretrained").checked = true;
+  } else {
+    clearUnsupportedPretrained(name);
   }
   clearStaleModelKwargs(prevModel, name);
   renderModelGrid();
@@ -605,6 +622,7 @@ function chooseModel(name) {
 function onModelInput() {
   const prevModel = state.model;
   state.model = document.getElementById("f_model").value.trim() || "cnn";
+  clearUnsupportedPretrained(state.model);
   clearStaleModelKwargs(prevModel, state.model);
   renderModelGrid();
   syncFromForm();
@@ -639,7 +657,11 @@ async function verifyDataPath(pathStr, generation) {
     const res = await fetch(`/api/check_path?path=${encodeURIComponent(pathStr)}`, {
       headers: authHeaders()
     });
-    if (res.ok) result = { ...result, ...await res.json() };
+    if (!res.ok) {
+      if (handleAuthFailure(res)) return;
+    } else {
+      result = { ...result, ...await res.json() };
+    }
   } catch (_) {}
   if (generation !== pathCheckGeneration || state.data_path !== pathStr) return;
   dataFileCheck = result;
@@ -1350,6 +1372,9 @@ function setJobButtonsDisabled(running) {
 }
 
 function validateTrainingConfig(cfg) {
+  if (cfg.pretrained && modelSupportsPretrained(cfg.model) === false) {
+    return `Model '${cfg.model}' does not support pretrained=true (no pretrained weights available).`;
+  }
   if (cfg.fresh && cfg.resume) {
     return "Cannot enable both 'Start Fresh' and 'Resume From Checkpoint'.";
   }

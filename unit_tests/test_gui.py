@@ -1041,28 +1041,433 @@ class TestGUIWorkspace(unittest.TestCase):
             self.assertIn("1D", by_name["cnn"]["dims"])
             self.assertIn("3D", by_name["cnn"]["dims"])
 
-    def test_windows_stop_uses_taskkill_tree_and_guards_oserror(self):
+    def test_windows_stop_uses_job_object_and_force_taskkill_fallback(self):
         from unittest.mock import MagicMock
 
         fake_proc = MagicMock()
         fake_proc.pid = 4321
         fake_proc.poll.return_value = None
         fake_proc.send_signal.side_effect = OSError("console unavailable")
+        fake_job = MagicMock()
+        fake_job.terminate.return_value = True
 
         with (
-            patch.object(app.os, "name", "nt"),
+            patch.object(app.sys, "platform", "win32"),
             patch.object(app.signal, "CTRL_BREAK_EVENT", 1, create=True),
             patch.object(app.subprocess, "run") as mock_run,
         ):
-            self.trainer._signal_process_tree(fake_proc, None, "int")
-            self.trainer._signal_process_tree(fake_proc, None, "term")
-            self.trainer._signal_process_tree(fake_proc, None, "kill")
+            # Failed CTRL_BREAK_EVENT returns False without futile non-/F taskkill
+            self.assertFalse(
+                self.trainer._signal_process_tree(
+                    fake_proc, None, "int", win_job=fake_job
+                )
+            )
+            mock_run.assert_not_called()
+
+            # Kill prefers TerminateJobObject when Win32 Job Object is assigned
+            self.assertTrue(
+                self.trainer._signal_process_tree(
+                    fake_proc, None, "kill", win_job=fake_job
+                )
+            )
+            fake_job.terminate.assert_called_once_with()
+            mock_run.assert_not_called()
+
+            # Without a Win32 Job Object, escalates directly to taskkill /F /T + proc.kill()
+            self.assertTrue(
+                self.trainer._signal_process_tree(fake_proc, None, "kill", win_job=None)
+            )
 
         fake_proc.send_signal.assert_called_once_with(1)
         called_cmds = [call.args[0] for call in mock_run.call_args_list]
-        self.assertEqual(called_cmds.count(["taskkill", "/T", "/PID", "4321"]), 2)
-        self.assertIn(["taskkill", "/F", "/T", "/PID", "4321"], called_cmds)
+        self.assertEqual(called_cmds, [["taskkill", "/F", "/T", "/PID", "4321"]])
+        fake_proc.kill.assert_called_once_with()
         fake_proc.terminate.assert_not_called()
+
+    def test_restrict_workspace_blocks_alias_shadowing_and_post_config_and_toctou(self):
+        outside = tempfile.TemporaryDirectory(prefix="wavedl-outside-")
+        self.addCleanup(outside.cleanup)
+        outside_dir = Path(outside.name).resolve()
+        outside_py = outside_dir / "evil.py"
+        outside_py.write_text("x = 1\n", encoding="utf-8")
+        outside_npz = outside_dir / "secret.npz"
+        outside_npz.write_bytes(b"")
+
+        raw_shadow = f"model: cnn\nimport_modules: []\nimport: {outside_py}\n"
+        nested_shadow = (
+            f"model:\n  import: {outside_py}\nimport_modules: []\n"
+            f"data_path: inside.npz\ndata:\n  data_path: {outside_npz}\n"
+        )
+        structured_shadow = {
+            "model": "cnn",
+            "import_modules": ["wavedl.models"],
+            "import": str(outside_py),
+        }
+
+        with patch.object(app, "RESTRICT_WORKSPACE", True):
+            # 1. Alias-shadowing bypass blocked in /api/train/start (raw YAML, nested, structured JSON, on-disk)
+            for label, payload in (
+                ("raw_yaml_shadow", {"raw_yaml": raw_shadow}),
+                ("nested_shadow", {"raw_yaml": nested_shadow}),
+                ("structured_shadow", {"config": structured_shadow}),
+            ):
+                with (
+                    self.subTest(train_case=label),
+                    self.assertRaises(HTTPError) as err,
+                ):
+                    self.request("/api/train/start", payload)
+                self.assertEqual(err.exception.code, 400)
+                self.assertIn("escapes workspace", err.exception.read().decode())
+                err.exception.close()
+
+            disk_cfg = self.root / "shadow.yaml"
+            disk_cfg.write_text(raw_shadow, encoding="utf-8")
+            with self.assertRaises(HTTPError) as disk_err:
+                self.request("/api/train/start", {"path": "shadow.yaml"})
+            self.assertEqual(disk_err.exception.code, 400)
+            self.assertIn("escapes workspace", disk_err.exception.read().decode())
+            disk_err.exception.close()
+
+            # 2. POST /api/config enforces workspace confinement for both raw_yaml and structured config
+            blocked_target = self.root / "blocked.yaml"
+            for label, payload in (
+                ("config_raw_shadow", {"path": "blocked.yaml", "raw_yaml": raw_shadow}),
+                (
+                    "config_structured_shadow",
+                    {"path": "blocked.yaml", "config": structured_shadow},
+                ),
+                (
+                    "config_outside_data",
+                    {
+                        "path": "blocked.yaml",
+                        "config": {"model": "cnn", "data_path": str(outside_npz)},
+                    },
+                ),
+            ):
+                with (
+                    self.subTest(config_case=label),
+                    self.assertRaises(HTTPError) as cfg_err,
+                ):
+                    self.request("/api/config", payload)
+                self.assertEqual(cfg_err.exception.code, 400)
+                self.assertIn("escapes workspace", cfg_err.exception.read().decode())
+                cfg_err.exception.close()
+                self.assertFalse(blocked_target.exists())
+
+            # Valid in-workspace POST /api/config still succeeds
+            ok_res = json.loads(
+                self.request(
+                    "/api/config",
+                    {
+                        "path": "safe.yaml",
+                        "config": {"model": "cnn", "data_path": "train.npz"},
+                    },
+                )
+            )
+            self.assertTrue(ok_res["ok"])
+            self.assertTrue((self.root / "safe.yaml").is_file())
+
+            # 3. On-disk validation occurs atomically inside TRAINER.start() under _start_lock
+            lock_held_during_validate = []
+            orig_validate = app._validate_workspace_config
+
+            def spy_validate(cfg):
+                # Non-blocking acquisition from a sibling thread fails iff _start_lock is held
+                acquired = []
+
+                def probe():
+                    got = self.trainer._start_lock.acquire(blocking=False)
+                    if got:
+                        self.trainer._start_lock.release()
+                    acquired.append(got)
+
+                t = threading.Thread(target=probe)
+                t.start()
+                t.join(timeout=5)
+                lock_held_during_validate.append(acquired == [False])
+                return orig_validate(cfg)
+
+            with (
+                patch.object(app, "_validate_workspace_config", side_effect=spy_validate),
+                self.assertRaises(ValueError),
+            ):
+                self.trainer.start(config_path=disk_cfg, yaml_text=None)
+            self.assertEqual(lock_held_during_validate, [True])
+
+    def test_stdlib_yaml_root_flow_mapping_and_unsupported_syntax_rejection(self):
+        outside = tempfile.TemporaryDirectory(prefix="wavedl-outside-flow-")
+        self.addCleanup(outside.cleanup)
+        outside_py = (Path(outside.name).resolve() / "evil.py").as_posix()
+        outside_npz = (Path(outside.name).resolve() / "secret.npz").as_posix()
+
+        flow_payload = json.dumps({"model": "cnn", "import": outside_py})
+        multiline_flow = (
+            "# leading comment\n"
+            "{\n"
+            '  "model": "cnn",\n'
+            f'  "data": {{"data_path": "{outside_npz}"}}\n'
+            "}\n"
+        )
+        valid_flow = '{"model": "cnn", "precision": "no", "lr": 1e-4}'
+
+        with patch.object(app, "_pyyaml", None):
+            parsed_valid = app.parse_yaml_text(valid_flow)
+            self.assertEqual(parsed_valid["model"], "cnn")
+            self.assertEqual(parsed_valid["precision"], "no")
+            self.assertAlmostEqual(parsed_valid["lr"], 1e-4)
+
+            parsed_flow = app.parse_yaml_text(flow_payload)
+            self.assertEqual(parsed_flow["import"], outside_py)
+
+            parsed_multi = app.parse_yaml_text(multiline_flow)
+            self.assertEqual(parsed_multi["data_data_path"], outside_npz)
+
+            # Root flow payloads with escaping paths must be blocked by --restrict-workspace
+            with patch.object(app, "RESTRICT_WORKSPACE", True):
+                for label, raw_doc in (
+                    ("single_line_flow", flow_payload),
+                    ("multiline_nested_flow", multiline_flow),
+                ):
+                    with (
+                        self.subTest(flow_case=label),
+                        self.assertRaises(HTTPError) as err,
+                    ):
+                        self.request("/api/train/start", {"raw_yaml": raw_doc})
+                    self.assertEqual(err.exception.code, 400)
+                    self.assertIn("escapes workspace", err.exception.read().decode())
+                    err.exception.close()
+
+            # Unsupported YAML syntax that PyYAML would interpret differently must raise ValueError
+            for bad_yaml in (
+                '["model", "cnn"]\n',
+                "---\nmodel: cnn\n",
+                "model: cnn\n...\n",
+                "%YAML 1.2\nmodel: cnn\n",
+                "%TAG !e! tag:example.com,2000:\nmodel: cnn\n",
+                "base: &a evil.py\nimport: *a\n",
+                "import: [*a]\n",
+                "<<: {import: evil.py}\n",
+                "import: |\n  evil.py\n",
+                '{"model": "cnn"} {"import": "evil.py"}\n',
+            ):
+                with self.subTest(bad_yaml=bad_yaml), self.assertRaises(ValueError):
+                    app.parse_yaml_text(bad_yaml)
+
+    @staticmethod
+    def _win_pid_alive(pid: int) -> bool:
+        import ctypes
+        from ctypes import wintypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        kernel32.OpenProcess.restype = wintypes.HANDLE
+        kernel32.GetExitCodeProcess.argtypes = [
+            wintypes.HANDLE,
+            ctypes.POINTER(wintypes.DWORD),
+        ]
+        kernel32.GetExitCodeProcess.restype = wintypes.BOOL
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.CloseHandle.restype = wintypes.BOOL
+
+        handle = kernel32.OpenProcess(0x1000, False, pid)
+        if not handle:
+            return False
+        try:
+            exit_code = wintypes.DWORD(0)
+            if not kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+                return False
+            return exit_code.value == 259
+        finally:
+            kernel32.CloseHandle(handle)
+
+    @unittest.skipUnless(sys.platform == "win32", "Windows Win32 Job Object test")
+    def test_windows_stop_kills_dead_leader_orphan_via_job_object(self):
+        import subprocess
+        import time
+
+        child_pid_file = self.root / "child_pid.txt"
+        child_code = (
+            "import os, pathlib, time; "
+            f"pathlib.Path({str(child_pid_file)!r}).write_text(str(os.getpid())); "
+            "print('CHILD_READY', flush=True); "
+            "time.sleep(30)"
+        )
+        leader_code = (
+            "import subprocess, sys; "
+            f"subprocess.Popen([sys.executable, '-c', {child_code!r}]); "
+            "print('LEADER_EXITING', flush=True)"
+        )
+        self.trainer._orphan_grace_timeout = 30.0
+        self.trainer.run([sys.executable, "-c", leader_code])
+        self.assertIsNotNone(self.trainer._win_job)
+
+        # Wait until child is alive holding stdout AND leader has already exited
+        deadline = time.monotonic() + 10.0
+        while time.monotonic() < deadline:
+            if (
+                child_pid_file.is_file()
+                and any(line == "CHILD_READY" for line in self.trainer.logs)
+                and self.trainer.process.poll() is not None
+            ):
+                break
+            time.sleep(0.05)
+        self.assertTrue(child_pid_file.is_file())
+        child_pid = int(child_pid_file.read_text().strip())
+        self.addCleanup(
+            lambda: subprocess.run(
+                ["taskkill", "/F", "/PID", str(child_pid)],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False,
+            )
+        )
+        self.assertIsNotNone(self.trainer.process.poll())
+        self.assertTrue(self.trainer.is_running())
+        self.assertTrue(self._win_pid_alive(child_pid))
+
+        status = self.trainer.stop(sigint_timeout=0.5, sigterm_timeout=0.5)
+        self.assertFalse(status["running"])
+        self.assertFalse(self.trainer.is_running())
+        self.assertEqual(status["exit_code"], 0)
+
+        kill_deadline = time.monotonic() + 5.0
+        while time.monotonic() < kill_deadline and self._win_pid_alive(child_pid):
+            time.sleep(0.05)
+        self.assertFalse(self._win_pid_alive(child_pid))
+
+        # Subsequent job must start and finish cleanly without being wedged
+        self.trainer.run([sys.executable, "-c", "print('recovered')"])
+        self.assertEqual(self.trainer.process.wait(timeout=10), 0)
+
+    @unittest.skipUnless(sys.platform == "win32", "Windows Win32 Job Object test")
+    def test_windows_stream_output_reaps_orphan_after_leader_natural_exit(self):
+        import subprocess
+        import time
+
+        child_pid_file = self.root / "orphan_pid.txt"
+        child_code = (
+            "import os, pathlib, time; "
+            f"pathlib.Path({str(child_pid_file)!r}).write_text(str(os.getpid())); "
+            "print('ORPHAN_RUNNING', flush=True); "
+            "time.sleep(30)"
+        )
+        leader_code = (
+            "import subprocess, sys; "
+            f"subprocess.Popen([sys.executable, '-c', {child_code!r}]); "
+            "print('LEADER_DONE', flush=True)"
+        )
+        self.trainer._orphan_grace_timeout = 0.4
+        self.trainer.run([sys.executable, "-c", leader_code])
+
+        deadline = time.monotonic() + 10.0
+        while time.monotonic() < deadline and self.trainer.is_running():
+            time.sleep(0.05)
+        self.assertFalse(self.trainer.is_running())
+        self.assertEqual(self.trainer.exit_code, 0)
+        if child_pid_file.is_file():
+            child_pid = int(child_pid_file.read_text().strip())
+            self.addCleanup(
+                lambda: subprocess.run(
+                    ["taskkill", "/F", "/PID", str(child_pid)],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    check=False,
+                )
+            )
+            kill_deadline = time.monotonic() + 5.0
+            while time.monotonic() < kill_deadline and self._win_pid_alive(child_pid):
+                time.sleep(0.05)
+            self.assertFalse(self._win_pid_alive(child_pid))
+
+    def test_main_restores_signal_handlers_after_trainer_stop(self):
+        events: list[str] = []
+        installed_handlers: dict[int, object] = {}
+        prev_handler = object()
+
+        def fake_signal(signum, handler):
+            if handler is prev_handler:
+                events.append(f"restore:{signum}")
+            else:
+                events.append(f"install:{signum}")
+                installed_handlers[signum] = handler
+            return prev_handler
+
+        class FakeServer:
+            server_port = 7860
+
+            def __init__(self, _addr, _handler):
+                self.shutdown_calls = 0
+
+            def serve_forever(self):
+                # Trigger shutdown signal twice to verify idempotency and teardown order
+                handler = installed_handlers[app.signal.SIGTERM]
+                handler(app.signal.SIGTERM, None)
+                handler(app.signal.SIGTERM, None)
+
+            def shutdown(self):
+                self.shutdown_calls += 1
+                events.append("server.shutdown")
+
+            def server_close(self):
+                events.append("server.close")
+
+        with (
+            patch.object(sys, "argv", ["wavedl-gui", "--no-browser"]),
+            patch.object(app, "ThreadingHTTPServer", FakeServer),
+            patch.object(app, "_find_free_port", return_value=7860),
+            patch.object(app.signal, "signal", side_effect=fake_signal),
+            patch.object(self.trainer, "is_running", return_value=True),
+            patch.object(
+                self.trainer,
+                "stop",
+                side_effect=lambda: events.append("trainer.stop"),
+            ),
+        ):
+            rc = app.main()
+
+        self.assertEqual(rc, 0)
+        stop_idx = events.index("trainer.stop")
+        close_idx = events.index("server.close")
+        restore_idx = events.index(f"restore:{app.signal.SIGTERM}")
+        self.assertLess(stop_idx, close_idx)
+        self.assertLess(close_idx, restore_idx)
+
+    def test_frontend_sticky_pretrained_reset_verify_path_auth_and_config_comment(self):
+        script = self.request("/app.js").decode()
+        self.assertIn("function modelSupportsPretrained(", script)
+        self.assertIn("function clearUnsupportedPretrained(", script)
+
+        choose_match = re.search(
+            r"function chooseModel\(name\)\s*\{.*?\n\}", script, re.DOTALL
+        )
+        self.assertIsNotNone(choose_match)
+        self.assertIn("clearUnsupportedPretrained(name)", choose_match.group(0))
+
+        input_match = re.search(
+            r"function onModelInput\(\)\s*\{.*?\n\}", script, re.DOTALL
+        )
+        self.assertIsNotNone(input_match)
+        self.assertIn("clearUnsupportedPretrained(state.model)", input_match.group(0))
+
+        validate_match = re.search(
+            r"function validateTrainingConfig\(cfg\)\s*\{.*?\n\}", script, re.DOTALL
+        )
+        self.assertIsNotNone(validate_match)
+        self.assertIn("modelSupportsPretrained(cfg.model) === false", validate_match.group(0))
+
+        verify_match = re.search(
+            r"async function verifyDataPath\(pathStr, generation\)\s*\{.*?\n\}",
+            script,
+            re.DOTALL,
+        )
+        self.assertIsNotNone(verify_match)
+        self.assertIn("handleAuthFailure(res)", verify_match.group(0))
+
+        config_template = (
+            Path(__file__).resolve().parents[1] / "configs/config.yaml"
+        ).read_text(encoding="utf-8")
+        self.assertNotIn("ignored otherwise", config_template)
+        self.assertIn("rejected otherwise", config_template)
 
     def test_parse_allowed_hosts_supports_ipv6_and_rejects_malformed(self):
         parsed = app._parse_allowed_hosts(

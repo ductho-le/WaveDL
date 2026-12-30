@@ -18,6 +18,9 @@ from accelerate import Accelerator, InitProcessGroupKwargs
 from wavedl.utils import wait_for_everyone
 
 
+_MPI_ENV_VARS = ("OMPI_COMM_WORLD_SIZE", "PMI_SIZE", "PMIX_RANK")
+
+
 def launch_local(work_dir: Path) -> int:
     """Configure rendezvous before torchrun starts, then propagate its exit code."""
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
@@ -25,6 +28,8 @@ def launch_local(work_dir: Path) -> int:
         port = listener.getsockname()[1]
 
     env = os.environ.copy()
+    for var in _MPI_ENV_VARS:
+        env.pop(var, None)
     env["ACCELERATE_USE_CPU"] = "true"
     env.setdefault("OMP_NUM_THREADS", "1")
     if sys.platform == "darwin":
@@ -56,9 +61,7 @@ def main():
     args = parser.parse_args()
     if "RANK" not in os.environ:
         return launch_local(args.work_dir)
-    has_mpi_env = any(
-        os.environ.get(var) for var in ("OMPI_COMM_WORLD_SIZE", "PMI_SIZE", "PMIX_RANK")
-    )
+    has_mpi_env = any(os.environ.get(var) for var in _MPI_ENV_VARS)
     pg_kwargs = [] if has_mpi_env else [InitProcessGroupKwargs(backend="gloo")]
     accelerator = Accelerator(cpu=True, kwargs_handlers=pg_kwargs)
     if accelerator.num_processes < 2:

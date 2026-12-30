@@ -72,3 +72,29 @@ def test_rank_worker_forces_gloo_without_mpi_env(monkeypatch, tmp_path):
     handlers = captured_kwargs.get("kwargs_handlers") or []
     assert len(handlers) == 1
     assert handlers[0].backend == "gloo"
+
+
+def test_local_check_strips_inherited_mpi_env_vars(monkeypatch, tmp_path):
+    """launch_local() must strip inherited MPI env vars so torchrun still picks Gloo."""
+    helpers = runpy.run_path(
+        str(Path(__file__).parents[1] / "tools/check_distributed.py")
+    )
+    monkeypatch.delenv("RANK", raising=False)
+    monkeypatch.setenv("OMPI_COMM_WORLD_SIZE", "4")
+    monkeypatch.setenv("PMI_SIZE", "4")
+    monkeypatch.setenv("PMIX_RANK", "0")
+    monkeypatch.setattr(
+        helpers["sys"],
+        "argv",
+        ["check_distributed", "--work-dir", str(tmp_path / "work")],
+    )
+    captured_env = {}
+
+    def run(command, **kwargs):
+        captured_env.update(kwargs["env"])
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(helpers["subprocess"], "run", run)
+    assert helpers["main"]() == 0
+    for var in ("OMPI_COMM_WORLD_SIZE", "PMI_SIZE", "PMIX_RANK"):
+        assert var not in captured_env

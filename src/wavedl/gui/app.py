@@ -15,7 +15,6 @@ Usage:
 from __future__ import annotations
 
 import argparse
-import ast
 import codecs
 import contextlib
 import datetime
@@ -239,7 +238,7 @@ def _strip_yaml_comment(line: str) -> str:
 
 
 def _split_yaml_flow_items(inner: str) -> list[str]:
-    """Split a YAML flow sequence body on top-level commas, respecting quotes/brackets."""
+    """Split a YAML flow collection body on top-level commas, respecting quotes/brackets."""
     parts: list[str] = []
     buf: list[str] = []
     in_single = False
@@ -280,18 +279,21 @@ def _split_yaml_flow_items(inner: str) -> list[str]:
                 depth = max(0, depth - 1)
                 buf.append(ch)
             elif ch == "," and depth == 0:
-                parts.append("".join(buf).strip())
+                item = "".join(buf).strip()
+                if not item:
+                    raise ValueError(f"Empty item in YAML flow collection: {inner}")
+                parts.append(item)
                 buf = []
             else:
                 buf.append(ch)
         i += 1
     tail = "".join(buf).strip()
-    if tail or parts:
+    if tail:
         parts.append(tail)
     return parts
 
 
-def _split_yaml_key_value(line: str) -> tuple[str, str] | None:
+def _split_yaml_key_value(line: str, *, flow: bool = False) -> tuple[str, str] | None:
     """Split a YAML ``key: value`` entry on the first unquoted colon."""
     in_single = False
     in_double = False
@@ -318,10 +320,139 @@ def _split_yaml_key_value(line: str) -> tuple[str, str] | None:
                 in_double = True
             elif ch == "'":
                 in_single = True
-            elif ch == ":" and (i + 1 == n or line[i + 1].isspace()):
+            elif ch == ":" and (
+                i + 1 == n
+                or line[i + 1].isspace()
+                or (flow and i > 0 and line[i - 1] in ('"', "'", "]", "}"))
+            ):
                 return line[:i].strip(), line[i + 1 :].strip()
         i += 1
     return None
+
+
+def _is_single_quoted_scalar(val: str, quote: str) -> bool:
+    """Return True if ``val`` is a single properly-closed YAML quoted scalar."""
+    if len(val) < 2 or val[0] != quote or val[-1] != quote:
+        return False
+    i = 1
+    n = len(val)
+    if quote == '"':
+        escaped = False
+        while i < n:
+            ch = val[i]
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                return i == n - 1
+            i += 1
+        return False
+    while i < n:
+        if val[i] == "'":
+            if i + 1 < n and val[i + 1] == "'":
+                i += 2
+                continue
+            return i == n - 1
+        i += 1
+    return False
+
+
+def _is_single_balanced_flow(val: str, open_ch: str, close_ch: str) -> bool:
+    """Return True if ``val`` is a single balanced flow collection from index 0 to end."""
+    if len(val) < 2 or val[0] != open_ch or val[-1] != close_ch:
+        return False
+    in_single = False
+    in_double = False
+    escaped = False
+    stack: list[str] = []
+    matching = {"[": "]", "{": "}"}
+    i = 0
+    n = len(val)
+    while i < n:
+        ch = val[i]
+        if in_double:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_double = False
+        elif in_single:
+            if ch == "'":
+                if i + 1 < n and val[i + 1] == "'":
+                    i += 1
+                else:
+                    in_single = False
+        else:
+            if ch == '"':
+                in_double = True
+            elif ch == "'":
+                in_single = True
+            elif ch in matching:
+                stack.append(matching[ch])
+            elif ch in ("]", "}"):
+                if not stack or stack[-1] != ch:
+                    return False
+                stack.pop()
+                if not stack and i != n - 1:
+                    return False
+        i += 1
+    return not in_single and not in_double and not stack
+
+
+_YAML_UNSUPPORTED_VALUE_PREFIXES = (
+    "&",
+    "*",
+    "!",
+    "|",
+    ">",
+    "%",
+    "@",
+    "`",
+    "]",
+    "}",
+    ",",
+)
+_YAML_UNSUPPORTED_KEY_PREFIXES = (
+    "&",
+    "*",
+    "!",
+    "?",
+    "|",
+    ">",
+    "%",
+    "@",
+    "`",
+    "{",
+    "[",
+    "]",
+    "}",
+    ",",
+)
+
+
+def _reject_json_constant(token: str) -> Any:
+    raise ValueError(f"Non-standard JSON constant: {token}")
+
+
+def _validate_and_unquote_yaml_key(raw_key: str) -> str:
+    """Validate and unquote a YAML mapping key in stdlib-only mode."""
+    k = raw_key.strip()
+    if not k:
+        raise ValueError("Empty YAML mapping key.")
+    if k[0] in ('"', "'"):
+        if not _is_single_quoted_scalar(k, k[0]):
+            raise ValueError(f"Invalid quoted YAML key: {raw_key}")
+        return _unquote_yaml_key(k)
+    if (
+        k == "<<"
+        or k.startswith(_YAML_UNSUPPORTED_KEY_PREFIXES)
+        or k in ("-", "?")
+        or k.startswith(("- ", "-\t", "? ", "?\t"))
+    ):
+        raise ValueError(f"Unsupported YAML key syntax without PyYAML: {raw_key}")
+    return k
 
 
 def _unquote_yaml_key(raw_key: str) -> str:
@@ -341,7 +472,7 @@ def _unquote_yaml_key(raw_key: str) -> str:
 
 
 def _parse_yaml_scalar(raw: str) -> Any:
-    """Parse a scalar or inline list value from YAML text using stdlib only."""
+    """Parse a scalar or inline flow value from YAML text using stdlib only."""
     val = raw.strip()
     low = val.lower()
     if low == "" or low in ("null", "~"):
@@ -350,7 +481,9 @@ def _parse_yaml_scalar(raw: str) -> Any:
         return True
     if low in ("false", "no", "off"):
         return False
-    if val.startswith('"') and val.endswith('"') and len(val) >= 2:
+    if val.startswith('"'):
+        if not _is_single_quoted_scalar(val, '"'):
+            raise ValueError(f"Invalid double-quoted YAML scalar: {val}")
         try:
             parsed_str = json.loads(val)
             if isinstance(parsed_str, str):
@@ -358,46 +491,49 @@ def _parse_yaml_scalar(raw: str) -> Any:
         except Exception:
             pass
         return val[1:-1]
-    if val.startswith("'") and val.endswith("'") and len(val) >= 2:
+    if val.startswith("'"):
+        if not _is_single_quoted_scalar(val, "'"):
+            raise ValueError(f"Invalid single-quoted YAML scalar: {val}")
         return val[1:-1].replace("''", "'")
-    if val.startswith("[") and val.endswith("]"):
+    if val.startswith("["):
+        if not _is_single_balanced_flow(val, "[", "]"):
+            raise ValueError(f"Invalid or unclosed YAML flow sequence: {val}")
         inner = val[1:-1].strip()
         if not inner:
             return []
         try:
-            parsed = ast.literal_eval(val)
+            parsed = json.loads(val, parse_constant=_reject_json_constant)
             if isinstance(parsed, list):
-                return parsed
+                return _sanitize_yaml_value(parsed)
         except Exception:
             pass
         return [_parse_yaml_scalar(part) for part in _split_yaml_flow_items(inner)]
-    if val.startswith("{") and val.endswith("}"):
+    if val.startswith("{"):
+        if not _is_single_balanced_flow(val, "{", "}"):
+            raise ValueError(f"Invalid or unclosed YAML flow mapping: {val}")
         inner = val[1:-1].strip()
         if not inner:
             return {}
         try:
-            parsed = json.loads(val)
+            parsed = json.loads(val, parse_constant=_reject_json_constant)
             if isinstance(parsed, dict):
-                return parsed
-        except Exception:
-            pass
-        try:
-            parsed = ast.literal_eval(val)
-            if isinstance(parsed, dict):
-                return parsed
+                return _sanitize_yaml_value(parsed)
         except Exception:
             pass
         mapping: dict[str, Any] = {}
         for part in _split_yaml_flow_items(inner):
-            kv = _split_yaml_key_value(part)
+            kv = _split_yaml_key_value(part, flow=True)
             if kv is None:
-                if ":" not in part:
-                    raise ValueError(f"Invalid YAML flow mapping entry: {part}")
-                k_part, v_part = part.split(":", 1)
-            else:
-                k_part, v_part = kv
-            mapping[_unquote_yaml_key(k_part)] = _parse_yaml_scalar(v_part)
+                raise ValueError(f"Invalid YAML flow mapping entry: {part}")
+            k_part, v_part = kv
+            mapping[_validate_and_unquote_yaml_key(k_part)] = _parse_yaml_scalar(v_part)
         return mapping
+    if (
+        val.startswith(_YAML_UNSUPPORTED_VALUE_PREFIXES)
+        or val in ("?", ":")
+        or val.startswith(("? ", "?\t", ": ", ":\t", "- ", "-\t"))
+    ):
+        raise ValueError(f"Unsupported YAML syntax without PyYAML: {val}")
     try:
         return int(val)
     except ValueError:
@@ -427,8 +563,17 @@ def _flatten_yaml_mapping(mapping: dict[str, Any], prefix: str = "") -> dict[str
     for raw_key, value in mapping.items():
         key = f"{prefix}_{raw_key}" if prefix else str(raw_key)
         if isinstance(value, dict) and not _is_preserved_mapping_key(key):
-            flat.update(_flatten_yaml_mapping(value, key))
+            for sub_key, sub_val in _flatten_yaml_mapping(value, key).items():
+                if sub_key in flat:
+                    raise ValueError(
+                        f"Conflicting configuration key after flattening: {sub_key}"
+                    )
+                flat[sub_key] = sub_val
         else:
+            if key in flat:
+                raise ValueError(
+                    f"Conflicting configuration key after flattening: {key}"
+                )
             flat[key] = _sanitize_yaml_value(value)
     return flat
 
@@ -443,14 +588,44 @@ def parse_yaml_text(text: str) -> dict[str, Any]:
             raise ValueError("YAML root must be a key-value mapping.")
         return _normalize_yaml_bool_choices(_flatten_yaml_mapping(loaded))
 
-    result: dict[str, Any] = {}
-    current_list_target: tuple[dict[str, Any], str] | None = None
-    prefix_stack: list[tuple[int, str, str]] = []
+    cleaned_lines: list[tuple[str, str]] = []
     for raw_line in text.splitlines():
         cleaned = _strip_yaml_comment(raw_line)
         if not cleaned.strip():
             continue
+        stripped = cleaned.strip()
+        if stripped.startswith("%"):
+            raise ValueError(
+                f"YAML directives are not supported without PyYAML: {raw_line}"
+            )
+        if stripped in ("---", "...") or stripped.startswith(
+            ("--- ", "---\t", "... ", "...\t")
+        ):
+            raise ValueError(
+                f"YAML document markers are not supported without PyYAML: {raw_line}"
+            )
+        cleaned_lines.append((raw_line, cleaned))
+
+    if not cleaned_lines:
+        return {}
+
+    first_stripped = cleaned_lines[0][1].strip()
+    if first_stripped.startswith("["):
+        raise ValueError("YAML root must be a key-value mapping.")
+    if first_stripped.startswith("{"):
+        flow_doc = " ".join(cleaned.strip() for _, cleaned in cleaned_lines)
+        parsed_flow = _parse_yaml_scalar(flow_doc)
+        if not isinstance(parsed_flow, dict):
+            raise ValueError("YAML root must be a key-value mapping.")
+        return _normalize_yaml_bool_choices(_flatten_yaml_mapping(parsed_flow))
+
+    result: dict[str, Any] = {}
+    current_list_target: tuple[dict[str, Any], str] | None = None
+    prefix_stack: list[tuple[int, str, str]] = []
+    for raw_line, cleaned in cleaned_lines:
         indent = len(cleaned) - len(cleaned.lstrip(" "))
+        if "\t" in cleaned[:indent] or cleaned.startswith("\t"):
+            raise ValueError(f"Tab indentation is not allowed in YAML: {raw_line}")
         stripped = cleaned.strip()
         if stripped.startswith("- ") or stripped == "-":
             if current_list_target is None:
@@ -468,7 +643,7 @@ def parse_yaml_text(text: str) -> dict[str, Any]:
         while prefix_stack and indent <= prefix_stack[-1][0]:
             prefix_stack.pop()
         key_part, val_str = kv
-        key = _unquote_yaml_key(key_part)
+        key = _validate_and_unquote_yaml_key(key_part)
         full_key = f"{prefix_stack[-1][1]}_{key}" if prefix_stack else key
         mapping_idx = next(
             (
@@ -502,7 +677,14 @@ def parse_yaml_text(text: str) -> dict[str, Any]:
             current_list_target = (result, full_key)
         else:
             current_list_target = None
-            result[full_key] = _parse_yaml_scalar(val_str)
+            parsed_val = _parse_yaml_scalar(val_str)
+            if isinstance(parsed_val, dict) and not _is_preserved_mapping_key(full_key):
+                for sub_key, sub_val in _flatten_yaml_mapping(
+                    parsed_val, full_key
+                ).items():
+                    result[sub_key] = sub_val
+            else:
+                result[full_key] = parsed_val
     return _normalize_yaml_bool_choices(result)
 
 
@@ -829,6 +1011,147 @@ def _read_index_html(*, embed_token: bool = True) -> bytes:
     return raw_bytes.replace(b"</head>", token_meta, 1)
 
 
+class _WindowsJobObject:
+    """Win32 Job Object with KILL_ON_JOB_CLOSE for reliable process-tree teardown."""
+
+    def __init__(self, handle: int) -> None:
+        self._lock = threading.Lock()
+        self._handle: int | None = handle
+
+    @classmethod
+    def create_and_assign(cls, pid: int) -> _WindowsJobObject | None:
+        if sys.platform != "win32":
+            return None
+        import ctypes
+        from ctypes import wintypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+
+        class _BasicLimitInfo(ctypes.Structure):
+            _fields_ = [
+                ("PerProcessUserTimeLimit", ctypes.c_int64),
+                ("PerJobUserTimeLimit", ctypes.c_int64),
+                ("LimitFlags", wintypes.DWORD),
+                ("MinimumWorkingSetSize", ctypes.c_size_t),
+                ("MaximumWorkingSetSize", ctypes.c_size_t),
+                ("ActiveProcessLimit", wintypes.DWORD),
+                ("Affinity", ctypes.c_size_t),
+                ("PriorityClass", wintypes.DWORD),
+                ("SchedulingClass", wintypes.DWORD),
+            ]
+
+        class _IoCounters(ctypes.Structure):
+            _fields_ = [
+                ("ReadOperationCount", ctypes.c_uint64),
+                ("WriteOperationCount", ctypes.c_uint64),
+                ("OtherOperationCount", ctypes.c_uint64),
+                ("ReadTransferCount", ctypes.c_uint64),
+                ("WriteTransferCount", ctypes.c_uint64),
+                ("OtherTransferCount", ctypes.c_uint64),
+            ]
+
+        class _ExtendedLimitInfo(ctypes.Structure):
+            _fields_ = [
+                ("BasicLimitInformation", _BasicLimitInfo),
+                ("IoInfo", _IoCounters),
+                ("ProcessMemoryLimit", ctypes.c_size_t),
+                ("JobMemoryLimit", ctypes.c_size_t),
+                ("PeakProcessMemoryUsed", ctypes.c_size_t),
+                ("PeakJobMemoryUsed", ctypes.c_size_t),
+            ]
+
+        kernel32.CreateJobObjectW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR]
+        kernel32.CreateJobObjectW.restype = wintypes.HANDLE
+        kernel32.SetInformationJobObject.argtypes = [
+            wintypes.HANDLE,
+            ctypes.c_int,
+            ctypes.c_void_p,
+            wintypes.DWORD,
+        ]
+        kernel32.SetInformationJobObject.restype = wintypes.BOOL
+        kernel32.OpenProcess.argtypes = [
+            wintypes.DWORD,
+            wintypes.BOOL,
+            wintypes.DWORD,
+        ]
+        kernel32.OpenProcess.restype = wintypes.HANDLE
+        kernel32.AssignProcessToJobObject.argtypes = [
+            wintypes.HANDLE,
+            wintypes.HANDLE,
+        ]
+        kernel32.AssignProcessToJobObject.restype = wintypes.BOOL
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.CloseHandle.restype = wintypes.BOOL
+
+        job_handle = kernel32.CreateJobObjectW(None, None)
+        if not job_handle:
+            return None
+
+        job_object_extended_limit_information = 9
+        job_object_limit_kill_on_job_close = 0x00002000
+        info = _ExtendedLimitInfo()
+        info.BasicLimitInformation.LimitFlags = job_object_limit_kill_on_job_close
+        if not kernel32.SetInformationJobObject(
+            job_handle,
+            job_object_extended_limit_information,
+            ctypes.byref(info),
+            ctypes.sizeof(info),
+        ):
+            kernel32.CloseHandle(job_handle)
+            return None
+
+        process_set_quota = 0x0100
+        process_terminate = 0x0001
+        proc_handle = kernel32.OpenProcess(
+            process_set_quota | process_terminate, False, pid
+        )
+        if not proc_handle:
+            kernel32.CloseHandle(job_handle)
+            return None
+        try:
+            if not kernel32.AssignProcessToJobObject(job_handle, proc_handle):
+                kernel32.CloseHandle(job_handle)
+                return None
+        finally:
+            kernel32.CloseHandle(proc_handle)
+
+        return cls(int(job_handle))
+
+    def terminate(self, exit_code: int = 1) -> bool:
+        if sys.platform != "win32":
+            return False
+        import ctypes
+        from ctypes import wintypes
+
+        with self._lock:
+            if self._handle is None:
+                return False
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            kernel32.TerminateJobObject.argtypes = [wintypes.HANDLE, wintypes.UINT]
+            kernel32.TerminateJobObject.restype = wintypes.BOOL
+            return bool(kernel32.TerminateJobObject(self._handle, exit_code))
+
+    def close(self) -> None:
+        if sys.platform != "win32":
+            return
+        import ctypes
+        from ctypes import wintypes
+
+        with self._lock:
+            handle = self._handle
+            if handle is None:
+                return
+            self._handle = None
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.CloseHandle.restype = wintypes.BOOL
+        kernel32.CloseHandle(handle)
+
+    def __del__(self) -> None:
+        with contextlib.suppress(Exception):
+            self.close()
+
+
 class TrainingManager:
     """Manages a single background WaveDL subprocess (train, test, or export) and captures logs."""
 
@@ -838,6 +1161,9 @@ class TrainingManager:
         self._stop_lock = threading.Lock()
         self.process: subprocess.Popen[bytes] | None = None
         self._pgid: int | None = None
+        self._win_job: _WindowsJobObject | None = None
+        self._stop_event: threading.Event | None = None
+        self._stream_tid: int | None = None
         self._stream_thread: threading.Thread | None = None
         self._orphan_grace_timeout: float = 2.0
         self._job_id: int = 0
@@ -876,9 +1202,23 @@ class TrainingManager:
         with self._start_lock:
             if self.is_running():
                 raise RuntimeError("Another WaveDL job is already running.")
+            if RESTRICT_WORKSPACE:
+                config_path = _validate_yaml_config_path(str(config_path))
             if yaml_text is not None:
+                if RESTRICT_WORKSPACE:
+                    _validate_workspace_config(parse_yaml_text(yaml_text))
                 config_path.parent.mkdir(parents=True, exist_ok=True)
                 config_path.write_text(yaml_text, encoding="utf-8")
+            elif RESTRICT_WORKSPACE:
+                if not config_path.is_file():
+                    raise FileNotFoundError(f"Config file not found: {config_path}")
+                if config_path.stat().st_size > MAX_JSON_PAYLOAD_BYTES:
+                    raise _PayloadTooLargeError(
+                        f"Config file exceeds maximum size ({MAX_JSON_PAYLOAD_BYTES} bytes)."
+                    )
+                _validate_workspace_config(
+                    parse_yaml_text(config_path.read_text(encoding="utf-8"))
+                )
             cmd = _resolve_wavedl_command()
             if num_gpus is not None and num_gpus > 0:
                 cmd.extend(["--num_gpus", str(num_gpus)])
@@ -901,7 +1241,7 @@ class TrainingManager:
                 "stderr": subprocess.STDOUT,
                 "bufsize": 0,
             }
-            if os.name == "posix":
+            if sys.platform != "win32":
                 popen_kwargs["start_new_session"] = True
             else:
                 popen_kwargs["creationflags"] = getattr(
@@ -911,8 +1251,16 @@ class TrainingManager:
             # Publish the new job only after launch succeeds. A failed Popen must
             # preserve the previous completed/idle state so the user can retry.
             proc = subprocess.Popen(cmd, **popen_kwargs)
+            win_job = (
+                _WindowsJobObject.create_and_assign(proc.pid)
+                if sys.platform == "win32"
+                else None
+            )
             self.process = proc
-            self._pgid = proc.pid if os.name == "posix" else None
+            self._pgid = proc.pid if sys.platform != "win32" else None
+            self._win_job = win_job
+            self._stop_event = threading.Event()
+            self._stream_tid = None
             self._job_id += 1
             self._logs.clear()
             self._log_base_offset = 0
@@ -932,7 +1280,7 @@ class TrainingManager:
         return self.status(0)
 
     @staticmethod
-    def _windows_taskkill(pid: int, *, force: bool) -> None:
+    def _windows_taskkill(pid: int, *, force: bool = True) -> None:
         args = ["taskkill", "/T", "/PID", str(pid)]
         if force:
             args.insert(1, "/F")
@@ -946,7 +1294,37 @@ class TrainingManager:
             )
 
     @staticmethod
+    def _windows_cancel_io(thread_id: int) -> None:
+        if sys.platform != "win32" or thread_id <= 0:
+            return
+        import ctypes
+        from ctypes import wintypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.OpenThread.argtypes = [
+            wintypes.DWORD,
+            wintypes.BOOL,
+            wintypes.DWORD,
+        ]
+        kernel32.OpenThread.restype = wintypes.HANDLE
+        kernel32.CancelSynchronousIo.argtypes = [wintypes.HANDLE]
+        kernel32.CancelSynchronousIo.restype = wintypes.BOOL
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.CloseHandle.restype = wintypes.BOOL
+
+        thread_terminate = 0x0001
+        h_thread = kernel32.OpenThread(thread_terminate, False, thread_id)
+        if not h_thread:
+            return
+        try:
+            kernel32.CancelSynchronousIo(h_thread)
+        finally:
+            kernel32.CloseHandle(h_thread)
+
+    @staticmethod
     def _posix_group_alive(pgid: int) -> bool:
+        if sys.platform == "win32":
+            return False
         try:
             os.killpg(pgid, 0)
             return True
@@ -956,9 +1334,13 @@ class TrainingManager:
             return True
 
     def _signal_process_tree(
-        self, proc: subprocess.Popen[bytes], pgid: int | None, stage: str
-    ) -> None:
-        if os.name == "posix":
+        self,
+        proc: subprocess.Popen[bytes],
+        pgid: int | None,
+        stage: str,
+        win_job: _WindowsJobObject | None = None,
+    ) -> bool:
+        if sys.platform != "win32":
             sig = {
                 "int": signal.SIGINT,
                 "term": signal.SIGTERM,
@@ -967,43 +1349,48 @@ class TrainingManager:
             target_pgid = pgid if pgid is not None else proc.pid
             try:
                 os.killpg(target_pgid, sig)
-                return
+                return True
             except ProcessLookupError:
-                return
+                return False
             except OSError:
                 with contextlib.suppress(OSError):
                     if stage == "kill":
                         proc.kill()
                     else:
                         proc.terminate()
-            return
+                return True
 
         if stage == "int":
             ctrl_break = getattr(signal, "CTRL_BREAK_EVENT", None)
             if ctrl_break is not None:
                 try:
                     proc.send_signal(ctrl_break)
-                    return
+                    return True
                 except (OSError, ValueError):
-                    pass
-            self._windows_taskkill(proc.pid, force=False)
-            return
-        if stage == "term":
-            self._windows_taskkill(proc.pid, force=False)
-            return
+                    return False
+            return False
+
+        if win_job is not None and win_job.terminate():
+            return True
         self._windows_taskkill(proc.pid, force=True)
         with contextlib.suppress(OSError):
             proc.kill()
+        return True
 
     def _stream_output(self, proc: subprocess.Popen[bytes]) -> None:
         decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
         pending = ""
-        pgid = proc.pid if os.name == "posix" else None
+        pgid = proc.pid if sys.platform != "win32" else None
+        with self._lock:
+            win_job = self._win_job if self.process is proc else None
+            stop_event = self._stop_event if self.process is proc else None
         sel: selectors.BaseSelector | None = None
         pipe_fd: int | None = None
+        stream_done = threading.Event()
+        win_watchdog: threading.Thread | None = None
         try:
             if proc.stdout is not None:
-                if os.name == "posix":
+                if sys.platform != "win32":
                     try:
                         pipe_fd = proc.stdout.fileno()
                         sel = selectors.DefaultSelector()
@@ -1014,11 +1401,48 @@ class TrainingManager:
                                 sel.close()
                         sel = None
                         pipe_fd = None
+                else:
+                    stream_tid = threading.get_native_id()
+                    with self._lock:
+                        if self.process is proc:
+                            self._stream_tid = stream_tid
+
+                    def _watch_windows_orphans() -> None:
+                        while not stream_done.is_set():
+                            if proc.poll() is not None:
+                                deadline = (
+                                    time.monotonic() + self._orphan_grace_timeout
+                                )
+                                while not stream_done.is_set():
+                                    if stop_event is not None and stop_event.is_set():
+                                        return
+                                    remaining = deadline - time.monotonic()
+                                    if remaining <= 0:
+                                        break
+                                    stream_done.wait(min(0.05, remaining))
+                                if stream_done.is_set() or (
+                                    stop_event is not None and stop_event.is_set()
+                                ):
+                                    return
+                                self._signal_process_tree(
+                                    proc, None, "kill", win_job=win_job
+                                )
+                                if not stream_done.wait(0.5):
+                                    self._windows_cancel_io(stream_tid)
+                                return
+                            stream_done.wait(0.05)
+
+                    win_watchdog = threading.Thread(
+                        target=_watch_windows_orphans, daemon=True
+                    )
+                    win_watchdog.start()
 
                 leader_exited_at: float | None = None
                 while True:
                     if sel is not None and pipe_fd is not None:
-                        if proc.poll() is not None:
+                        if proc.poll() is not None and (
+                            stop_event is None or not stop_event.is_set()
+                        ):
                             now = time.monotonic()
                             if leader_exited_at is None:
                                 leader_exited_at = now
@@ -1037,7 +1461,10 @@ class TrainingManager:
                         except OSError:
                             break
                     else:
-                        chunk = proc.stdout.read(4096)
+                        try:
+                            chunk = proc.stdout.read(4096)
+                        except OSError:
+                            break
                     if not chunk:
                         break
                     pending += decoder.decode(chunk, final=False)
@@ -1067,6 +1494,9 @@ class TrainingManager:
                             self._active_progress = ""
                             self._append_log_unlocked(clean_tail)
         finally:
+            stream_done.set()
+            if win_watchdog is not None:
+                win_watchdog.join(timeout=1.0)
             if sel is not None:
                 with contextlib.suppress(OSError):
                     sel.close()
@@ -1074,7 +1504,15 @@ class TrainingManager:
                 with contextlib.suppress(OSError):
                     proc.stdout.close()
             rc = proc.wait()
+            if win_job is not None:
+                win_job.close()
             with self._lock:
+                if self._win_job is win_job:
+                    self._win_job = None
+                if self._stop_event is stop_event:
+                    self._stop_event = None
+                if self.process is proc:
+                    self._stream_tid = None
                 self._active_progress = ""
                 self.exit_code = rc
                 self.end_time = time.time()
@@ -1091,9 +1529,13 @@ class TrainingManager:
             with self._lock:
                 proc = self.process
                 pgid = self._pgid
+                win_job = self._win_job
+                stop_event = self._stop_event
                 stream_thread = self._stream_thread
                 active = self._active()
                 if active:
+                    if stop_event is not None:
+                        stop_event.set()
                     self._append_log_unlocked(
                         "\n[Sending interrupt signal to running job (up to 30s for graceful checkpoint save)...]"
                     )
@@ -1104,20 +1546,21 @@ class TrainingManager:
             def _still_alive() -> bool:
                 if proc.poll() is None:
                     return True
-                if os.name == "posix" and pgid is not None:
+                if sys.platform != "win32" and pgid is not None:
                     return self._posix_group_alive(pgid)
                 return stream_thread is not None and stream_thread.is_alive()
 
             if proc.poll() is None:
-                self._signal_process_tree(proc, pgid, "int")
-                deadline = time.monotonic() + max(0.1, sigint_timeout)
-                while time.monotonic() < deadline:
-                    if not _still_alive():
-                        break
-                    time.sleep(0.1)
+                sent = self._signal_process_tree(proc, pgid, "int", win_job=win_job)
+                if sent:
+                    deadline = time.monotonic() + max(0.1, sigint_timeout)
+                    while time.monotonic() < deadline:
+                        if not _still_alive():
+                            break
+                        time.sleep(0.1)
 
-            if _still_alive():
-                self._signal_process_tree(proc, pgid, "term")
+            if sys.platform != "win32" and _still_alive():
+                self._signal_process_tree(proc, pgid, "term", win_job=win_job)
                 term_deadline = time.monotonic() + max(0.1, sigterm_timeout)
                 while time.monotonic() < term_deadline:
                     if not _still_alive():
@@ -1125,12 +1568,22 @@ class TrainingManager:
                     time.sleep(0.1)
 
             if _still_alive():
-                self._signal_process_tree(proc, pgid, "kill")
+                self._signal_process_tree(proc, pgid, "kill", win_job=win_job)
                 kill_deadline = time.monotonic() + 2.0
                 while time.monotonic() < kill_deadline:
                     if not _still_alive():
                         break
                     time.sleep(0.05)
+
+            if (
+                sys.platform == "win32"
+                and stream_thread is not None
+                and stream_thread.is_alive()
+            ):
+                with self._lock:
+                    stream_tid = self._stream_tid if self.process is proc else None
+                if stream_tid is not None:
+                    self._windows_cancel_io(stream_tid)
 
             if stream_thread is not None:
                 stream_thread.join(timeout=2.0)
@@ -1248,27 +1701,51 @@ def _validate_workspace_import_entry(entry: str) -> None:
         _resolve_user_path(token)
 
 
+def _iter_raw_config_entries(
+    config: dict[str, Any], parent_key: str = "", sep: str = "_"
+) -> list[tuple[str, Any]]:
+    """Flatten nested config mappings without dropping shadowed alias entries."""
+    entries: list[tuple[str, Any]] = []
+    for key, value in config.items():
+        if key == "_metadata" or not isinstance(key, str):
+            continue
+        new_key = f"{parent_key}{sep}{key}" if parent_key else key
+        if isinstance(value, dict) and not _is_preserved_mapping_key(new_key):
+            entries.extend(_iter_raw_config_entries(value, new_key, sep))
+        else:
+            entries.append((new_key, value))
+    return entries
+
+
+def _iter_string_values(val: Any) -> list[str]:
+    """Extract all non-empty string values from a scalar or nested sequence."""
+    if isinstance(val, str):
+        return [val] if val.strip() else []
+    if isinstance(val, (list, tuple)):
+        out: list[str] = []
+        for item in val:
+            out.extend(_iter_string_values(item))
+        return out
+    return []
+
+
 def _validate_workspace_config(config: dict[str, Any]) -> None:
     """Validate all path-bearing YAML config fields against ``WORKSPACE_ROOT``."""
     if not RESTRICT_WORKSPACE:
         return
-    flat = _flatten_config(config)
-    for key in _WORKSPACE_PATH_KEYS:
-        val = flat.get(key)
-        if isinstance(val, str) and val.strip():
-            _resolve_user_path(val)
-        elif isinstance(val, list):
-            for item in val:
-                if isinstance(item, str) and item.strip():
-                    _resolve_user_path(item)
-    imports = flat.get("import_modules")
-    if isinstance(imports, str) and imports.strip():
-        for entry in imports.split(","):
-            _validate_workspace_import_entry(entry)
-    elif isinstance(imports, list):
-        for entry in imports:
-            if isinstance(entry, str) and entry.strip():
-                _validate_workspace_import_entry(entry)
+    for raw_key, val in _iter_raw_config_entries(config):
+        canon_key = _canonicalize_config_key(raw_key)
+        if canon_key in _WORKSPACE_PATH_KEYS:
+            for item in _iter_string_values(val):
+                _resolve_user_path(item)
+        elif canon_key == "import_modules":
+            if isinstance(val, str) and val.strip():
+                _validate_workspace_import_entry(val)
+                for entry in val.split(","):
+                    _validate_workspace_import_entry(entry)
+            else:
+                for entry in _iter_string_values(val):
+                    _validate_workspace_import_entry(entry)
 
 
 _MODEL_DISCOVERY_LOCK = threading.Lock()
@@ -1778,16 +2255,21 @@ class WaveDLGUIHandler(BaseHTTPRequestHandler):
             try:
                 target = _validate_yaml_config_path(raw_path)
                 if isinstance(cfg_raw_yaml, str) and cfg_raw_yaml.strip():
-                    parse_yaml_text(cfg_raw_yaml)
+                    parsed_cfg = parse_yaml_text(cfg_raw_yaml)
+                    _validate_workspace_config(parsed_cfg)
                     saved_yaml = cfg_raw_yaml
                 elif isinstance(cfg, dict):
+                    _validate_workspace_config(cfg)
                     saved_yaml = format_config_yaml(cfg)
-                    parse_yaml_text(saved_yaml)
+                    parsed_cfg = parse_yaml_text(saved_yaml)
+                    _validate_workspace_config(parsed_cfg)
                 else:
                     raise ValueError("Either 'config' or 'raw_yaml' must be provided.")
 
-                target.parent.mkdir(parents=True, exist_ok=True)
-                target.write_text(saved_yaml, encoding="utf-8")
+                with TRAINER._start_lock:
+                    target = _validate_yaml_config_path(raw_path)
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    target.write_text(saved_yaml, encoding="utf-8")
                 self._send_json(
                     {
                         "ok": True,
@@ -1831,14 +2313,13 @@ class WaveDLGUIHandler(BaseHTTPRequestHandler):
                     _validate_workspace_config(parsed_cfg)
                     train_yaml_text = train_raw_yaml
                 elif isinstance(cfg, dict):
+                    _validate_workspace_config(cfg)
                     train_yaml_text = format_config_yaml(cfg)
                     parsed_cfg = parse_yaml_text(train_yaml_text)
                     _validate_workspace_config(parsed_cfg)
                 else:
-                    if RESTRICT_WORKSPACE and target.is_file():
-                        _validate_workspace_config(
-                            parse_yaml_text(target.read_text(encoding="utf-8"))
-                        )
+                    # On-disk config validation happens atomically inside
+                    # TRAINER.start() under TRAINER._start_lock to close TOCTOU.
                     train_yaml_text = None
 
                 status = TRAINER.start(
@@ -2161,22 +2642,30 @@ def main() -> int:
 
     if is_main_thread:
         prev_sigterm = signal.signal(signal.SIGTERM, _handle_shutdown_signal)
-        if hasattr(signal, "SIGHUP"):
+        if sys.platform != "win32" and hasattr(signal, "SIGHUP"):
             prev_sighup = signal.signal(signal.SIGHUP, _handle_shutdown_signal)
 
     try:
-        server.serve_forever()
-    except KeyboardInterrupt:
-        print("\nShutting down WaveDL GUI...")
+        try:
+            server.serve_forever()
+        except KeyboardInterrupt:
+            print("\nShutting down WaveDL GUI...")
+        finally:
+            try:
+                if TRAINER.is_running():
+                    TRAINER.stop()
+            finally:
+                server.server_close()
     finally:
         if is_main_thread:
             if prev_sigterm is not None:
                 signal.signal(signal.SIGTERM, prev_sigterm)
-            if prev_sighup is not None and hasattr(signal, "SIGHUP"):
+            if (
+                prev_sighup is not None
+                and sys.platform != "win32"
+                and hasattr(signal, "SIGHUP")
+            ):
                 signal.signal(signal.SIGHUP, prev_sighup)
-        if TRAINER.is_running():
-            TRAINER.stop()
-        server.server_close()
     return 0
 
 
