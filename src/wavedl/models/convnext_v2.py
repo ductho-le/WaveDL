@@ -181,7 +181,7 @@ class ConvNeXtV2Base(BaseModel):
         dropout_rate: float = 0.1,
         **kwargs,
     ):
-        super().__init__(in_shape, out_size, in_channels=kwargs.get("in_channels"))
+        super().__init__(in_shape, out_size, **kwargs)
 
         if depths is None:
             depths_list = [3, 3, 9, 3]
@@ -489,7 +489,7 @@ class ConvNeXtV2TinyPretrained(BaseModel):
         dropout_rate: float = 0.3,
         **kwargs,
     ):
-        super().__init__(in_shape, out_size, in_channels=kwargs.get("in_channels"))
+        super().__init__(in_shape, out_size, **kwargs)
 
         if len(self.in_shape) != 2:
             raise ValueError(

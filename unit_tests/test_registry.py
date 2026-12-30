@@ -377,5 +377,85 @@ class TestRegistryIntegration:
         with pytest.raises(ValueError, match="in_channels=3"):
             CNN(in_shape=(32, 32), out_size=2, in_channels=3)
 
-        r18 = ResNet18(in_shape=(32, 32), out_size=2, block=Bottleneck)
+        with pytest.raises(TypeError, match="block"):
+            ResNet18(in_shape=(32, 32), out_size=2, block=Bottleneck)
+
+        r18 = ResNet18(in_shape=(32, 32), out_size=2)
         assert isinstance(r18.layer1[0], BasicBlock)
+
+    def test_direct_model_constructors_reject_unknown_kwargs(self):
+        """Direct Python model constructors reject typos and unsupported kwargs."""
+        from wavedl.models._template import TemplateModel
+        from wavedl.models.cnn import CNN
+        from wavedl.models.convnext import ConvNeXtTiny
+        from wavedl.models.convnext_v2 import ConvNeXtV2Tiny
+        from wavedl.models.densenet import DenseNet121
+        from wavedl.models.fastvit import FastViTT8
+        from wavedl.models.inversionnet import InversionNet, InversionNetResize
+        from wavedl.models.mamba import Mamba1D, VimTiny
+        from wavedl.models.resnet import (
+            BasicBlock,
+            Bottleneck,
+            ResNet18,
+            ResNet34,
+            ResNet50,
+        )
+        from wavedl.models.s4d import S4DSmall
+        from wavedl.models.tcn import TCNSmall
+        from wavedl.models.unet import UNetField, UNetRegression
+        from wavedl.models.unireplknet import UniRepLKNetTiny
+        from wavedl.models.vit import ViTTiny
+        from wavedl.models.wavenet import WaveNetSmall
+
+        invalid_calls = [
+            lambda: CNN((64, 64), 3, dropout=0.5),
+            lambda: CNN((32, 32), 2, out_shape=(1, 32, 32)),
+            lambda: ResNet18((32, 32), 3, pretrained=True),
+            lambda: ResNet18((32, 32), 3, block=Bottleneck),
+            lambda: ResNet34((32, 32), 3, block=Bottleneck),
+            lambda: ResNet50((32, 32), 3, block=BasicBlock),
+            lambda: S4DSmall((64,), 3, dropout=0.5),
+            lambda: Mamba1D((64,), 3, d_model=16, n_layers=1, unknown_arg=1),
+            lambda: VimTiny((32, 32), 3, d_model=16, n_layers=1, unknown_arg=1),
+            lambda: TCNSmall((64,), 3, num_channels=[8, 8], unknown_arg=1),
+            lambda: WaveNetSmall(
+                (64,), 3, channels=8, skip_channels=8, n_layers=2, unknown_arg=1
+            ),
+            lambda: UNetRegression(
+                (16, 16), 3, base_channels=4, depth=2, unknown_arg=1
+            ),
+            lambda: UNetField((16, 16), 3, base_channels=4, depth=2, unknown_arg=1),
+            lambda: InversionNet((16, 16), 2, base_channels=4, unknown_arg=1),
+            lambda: InversionNetResize((16, 16), 2, base_channels=4, unknown_arg=1),
+            lambda: ConvNeXtTiny(
+                (32, 32), 2, depths=[1, 1], dims=[8, 8], unknown_arg=1
+            ),
+            lambda: ConvNeXtV2Tiny(
+                (32, 32), 2, depths=[1, 1], dims=[8, 8], unknown_arg=1
+            ),
+            lambda: DenseNet121(
+                (32, 32), 2, block_config=[1, 1], growth_rate=4, unknown_arg=1
+            ),
+            lambda: UniRepLKNetTiny(
+                (32, 32),
+                2,
+                depths=[1, 1],
+                dims=[8, 8],
+                kernel_sizes=[3, 3],
+                unknown_arg=1,
+            ),
+            lambda: ViTTiny(
+                (32, 32), 2, embed_dim=16, depth=1, num_heads=2, unknown_arg=1
+            ),
+            lambda: FastViTT8((32, 32), 2, pretrained=False, unknown_arg=1),
+            lambda: TemplateModel((32, 32), 2, unknown_arg=1),
+        ]
+        for call in invalid_calls:
+            with pytest.raises(TypeError):
+                call()
+
+        # Valid pipeline no-op flags and legacy TemplateModel dropout alias still work
+        assert ResNet18((32, 32), 2, pretrained=False, out_shape=None).in_channels == 1
+        assert TemplateModel((32, 32), 2, dropout=0.2).dropout_rate == pytest.approx(
+            0.2
+        )

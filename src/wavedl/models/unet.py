@@ -218,7 +218,7 @@ class UNetRegression(BaseModel):
         dropout_rate: float = 0.1,
         **kwargs,
     ):
-        super().__init__(in_shape, out_size, in_channels=kwargs.get("in_channels"))
+        super().__init__(in_shape, out_size, **kwargs)
         _validate_config(self.in_shape, out_size, base_channels, depth)
         dropout_rate = validate_dropout_rate(dropout_rate)
 
@@ -374,7 +374,7 @@ class UNetField(BaseModel):
         dropout_rate: float = 0.1,
         **kwargs,
     ):
-        super().__init__(in_shape, out_size, in_channels=kwargs.get("in_channels"))
+        super().__init__(in_shape, out_size, **kwargs)
         _validate_config(self.in_shape, out_size, base_channels, depth)
         dropout_rate = validate_dropout_rate(dropout_rate)
 

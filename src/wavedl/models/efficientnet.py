@@ -79,7 +79,7 @@ class EfficientNetBase(BaseModel):
         freeze_backbone: bool = False,
         **kwargs,
     ):
-        super().__init__(in_shape, out_size, in_channels=kwargs.get("in_channels"))
+        super().__init__(in_shape, out_size, **kwargs)
 
         if not TORCHVISION_AVAILABLE:
             raise ImportError(

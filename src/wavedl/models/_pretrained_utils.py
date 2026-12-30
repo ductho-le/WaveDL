@@ -290,6 +290,12 @@ _SINGLETON_SAFE_BN_MAP: dict[type[nn.Module], _BatchNormType] = {
 _SINGLETON_SAFE_ACT_BN_CACHE: dict[_BatchNormType, _BatchNormType] = {}
 
 
+def _reconstruct_singleton_safe_act_bn(bn_cls: _BatchNormType) -> nn.Module:
+    """Reconstruct a cached singleton-safe BatchNorm+act module during unpickling."""
+    safe_cls = _get_singleton_safe_act_bn_class(bn_cls)
+    return safe_cls.__new__(safe_cls)
+
+
 def _get_singleton_safe_act_bn_class(bn_cls: _BatchNormType) -> _BatchNormType:
     """Build a cached singleton-safe subclass for BatchNorm+drop+act layers (e.g. timm)."""
     cached = _SINGLETON_SAFE_ACT_BN_CACHE.get(bn_cls)
@@ -317,12 +323,19 @@ def _get_singleton_safe_act_bn_class(bn_cls: _BatchNormType) -> _BatchNormType:
             return self.act(x)
         return bn_cls.forward(self, x)
 
+    def _reduce(self):
+        return (_reconstruct_singleton_safe_act_bn, (bn_cls,), self.__getstate__())
+
     safe_cls = cast(
         "_BatchNormType",
         type(
             f"SingletonSafe{bn_cls.__name__}",
             (bn_cls,),
-            {"forward": _safe_forward, "__module__": __name__},
+            {
+                "forward": _safe_forward,
+                "__reduce__": _reduce,
+                "__module__": __name__,
+            },
         ),
     )
     _SINGLETON_SAFE_ACT_BN_CACHE[bn_cls] = safe_cls
@@ -678,7 +691,8 @@ def find_and_adapt_input_convs(
     Args:
         backbone: The backbone model to adapt
         pretrained: Whether to adapt pretrained weights by summing RGB channels
-        adapt_all: If True, adapt all ungrouped 3-channel Conv layers.
+        adapt_all: If True, adapt all ungrouped 3-channel Conv layers sharing
+                   the top-level stem prefix of the first matched conv.
                    If False (default), only adapt the first one found.
 
     Returns:
@@ -687,7 +701,7 @@ def find_and_adapt_input_convs(
     Example:
         >>> # For timm models (adapt first conv only)
         >>> count = find_and_adapt_input_convs(model.backbone, pretrained=True)
-        >>> # For models with multiple input convs (e.g., FastViT)
+        >>> # For models with multiple input convs in the stem (e.g., FastViT)
         >>> count = find_and_adapt_input_convs(
         ...     model.backbone, pretrained=True, adapt_all=True
         ... )
@@ -695,9 +709,16 @@ def find_and_adapt_input_convs(
     conv_types = (nn.Conv1d, nn.Conv2d, nn.Conv3d)
     adapted_count = 0
     adapted_ids: set[int] = set()
+    scope_root: str | None = None
 
     for name, module in backbone.named_modules():
         if not name or id(module) in adapted_ids:
+            continue
+        if (
+            scope_root is not None
+            and name != scope_root
+            and not name.startswith(f"{scope_root}.")
+        ):
             continue
         if not hasattr(module, "in_channels") or module.in_channels != 3:
             continue
@@ -716,6 +737,8 @@ def find_and_adapt_input_convs(
             adapted_ids.add(id(old_conv))
             adapted_ids.add(id(new_conv))
             adapted_count += 1
+            if scope_root is None:
+                scope_root = name.split(".", 1)[0]
 
         elif isinstance(module, conv_types):
             if module.groups != 1:
@@ -735,6 +758,8 @@ def find_and_adapt_input_convs(
             adapted_ids.add(id(module))
             adapted_ids.add(id(new_conv))
             adapted_count += 1
+            if scope_root is None:
+                scope_root = name.split(".", 1)[0]
 
         if not adapt_all and adapted_count > 0:
             break

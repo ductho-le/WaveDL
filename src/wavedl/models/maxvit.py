@@ -2,13 +2,16 @@
 MaxViT: Multi-Axis Vision Transformer
 ======================================
 
-MaxViT combines local and global attention with O(n) complexity using
-multi-axis attention: block attention (local) + grid attention (global sparse).
+MaxViT combines local and global attention with O(n) complexity at fixed
+window size using multi-axis attention: block attention (local) + grid
+attention (global sparse). Note that timm scales attention partition windows
+with ``img_size`` when inputs exceed the native size (e.g. 224x224), which
+increases attention cost quadratically in spatial area above native size.
 
 **Key Features**:
     - Multi-axis attention for both local and global context
     - Hybrid design with MBConv + attention
-    - Linear O(n) complexity
+    - Linear O(n) complexity at native resolution (quadratic window scaling above native size in timm)
     - Hierarchical multi-scale features
 
 **Variants**:
@@ -78,7 +81,7 @@ class MaxViTBase(BaseModel):
         dropout_rate: float = 0.3,
         **kwargs,
     ):
-        super().__init__(in_shape, out_size, in_channels=kwargs.get("in_channels"))
+        super().__init__(in_shape, out_size, **kwargs)
 
         if len(self.in_shape) != 2:
             raise ValueError(

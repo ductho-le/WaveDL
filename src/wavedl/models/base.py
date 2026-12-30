@@ -10,7 +10,7 @@ Author: Ductho Le (ductho.le@outlook.com)
 
 from abc import ABC, abstractmethod
 from math import isfinite
-from numbers import Integral
+from numbers import Integral, Real
 from typing import Any
 
 import torch
@@ -86,26 +86,32 @@ def compute_num_groups(num_channels: int, preferred_groups: int = 32) -> int:
 
 def validate_dropout_rate(value: Any, name: str = "dropout_rate") -> float:
     """Validate that a dropout probability is a finite number in ``[0, 1)``."""
-    if (
-        isinstance(value, bool)
-        or not isinstance(value, (int, float))
-        or not isfinite(value)
-        or not (0.0 <= float(value) < 1.0)
-    ):
+    if isinstance(value, bool) or not isinstance(value, Real):
         raise ValueError(f"{name} must be a finite number in [0, 1), got {value!r}.")
-    return float(value)
+    try:
+        rate = float(value)
+    except OverflowError as exc:
+        raise ValueError(
+            f"{name} must be a finite number in [0, 1), got {value!r}."
+        ) from exc
+    if not isfinite(rate) or not (0.0 <= rate < 1.0):
+        raise ValueError(f"{name} must be a finite number in [0, 1), got {value!r}.")
+    return rate
 
 
 def validate_drop_path_rate(value: Any, name: str = "drop_path_rate") -> float:
     """Validate that a stochastic-depth rate is a finite number in ``[0, 1]``."""
-    if (
-        isinstance(value, bool)
-        or not isinstance(value, (int, float))
-        or not isfinite(value)
-        or not (0.0 <= float(value) <= 1.0)
-    ):
+    if isinstance(value, bool) or not isinstance(value, Real):
         raise ValueError(f"{name} must be a finite number in [0, 1], got {value!r}.")
-    return float(value)
+    try:
+        rate = float(value)
+    except OverflowError as exc:
+        raise ValueError(
+            f"{name} must be a finite number in [0, 1], got {value!r}."
+        ) from exc
+    if not isfinite(rate) or not (0.0 <= rate <= 1.0):
+        raise ValueError(f"{name} must be a finite number in [0, 1], got {value!r}.")
+    return rate
 
 
 class BaseModel(nn.Module, ABC):
@@ -192,8 +198,8 @@ class BaseModel(nn.Module, ABC):
             or out_size <= 0
         ):
             raise ValueError("out_size must be a positive integer.")
-        if "in_channels" in kwargs and kwargs["in_channels"] is not None:
-            in_channels = kwargs["in_channels"]
+        in_channels = kwargs.pop("in_channels", None)
+        if in_channels is not None:
             if (
                 not isinstance(in_channels, Integral)
                 or isinstance(in_channels, bool)
@@ -210,6 +216,19 @@ class BaseModel(nn.Module, ABC):
                     f"in_channels={in_channels}; "
                     f"supported_input_channels={supported}."
                 )
+        # Allow no-op pipeline flags forwarded by build_model() for uniform dispatch,
+        # while rejecting unsupported values (e.g. pretrained=True, out_shape=(...))
+        # and all unrecognized keyword arguments.
+        if "pretrained" in kwargs and kwargs["pretrained"] is False:
+            kwargs.pop("pretrained")
+        if "out_shape" in kwargs and kwargs["out_shape"] is None:
+            kwargs.pop("out_shape")
+        if kwargs:
+            unexpected = ", ".join(sorted(kwargs))
+            raise TypeError(
+                f"{self.__class__.__name__}.__init__() got unexpected keyword "
+                f"argument(s): {unexpected}"
+            )
         self.in_shape = tuple(int(size) for size in spatial_shape)
         self.out_size = int(out_size)
 

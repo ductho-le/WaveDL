@@ -38,6 +38,7 @@ Author: Ductho Le (ductho.le@outlook.com)
 
 import copy
 import math
+import warnings
 from numbers import Integral
 from typing import Any, ClassVar
 
@@ -132,42 +133,63 @@ class S4DKernel(nn.Module):
         ver_key = f"{prefix}s4d_version"
         log_dt_key = f"{prefix}log_dt"
         ver = state_dict.get(ver_key)
-        if ver is None or (ver.numel() == 1 and int(ver.item()) < 2):
-            self._legacy_v1 = True
-            if ver is None:
-                state_dict[ver_key] = torch.tensor(
-                    1, dtype=torch.int64, device=self.s4d_version.device
-                )
+        inferred_legacy_v1 = ver is None and log_dt_key in state_dict
+        explicit_legacy_v1 = (
+            ver is not None and ver.numel() == 1 and int(ver.item()) < 2
+        )
+        explicit_v2 = ver is not None and ver.numel() == 1 and int(ver.item()) >= 2
+
+        if inferred_legacy_v1 or explicit_legacy_v1:
             legacy_log_dt = state_dict.get(log_dt_key)
             if (
                 legacy_log_dt is not None
                 and legacy_log_dt.shape != self.log_dt.shape
                 and legacy_log_dt.shape == (self.d_model, self.d_state)
             ):
-                self.log_dt = nn.Parameter(
-                    torch.empty_like(
-                        legacy_log_dt,
-                        device=self.log_dt.device,
-                        dtype=self.log_dt.dtype,
-                    ),
-                    requires_grad=self.log_dt.requires_grad,
+                if (
+                    self.log_dt.shape == (self.d_model, 1)
+                    and torch.distributed.is_available()
+                    and torch.distributed.is_initialized()
+                ):
+                    warnings.warn(
+                        f"Resizing S4D parameter '{log_dt_key}' from "
+                        f"{tuple(self.log_dt.shape)} to {tuple(legacy_log_dt.shape)} "
+                        "for legacy v1 checkpoint compatibility while torch.distributed "
+                        "is initialized. DDP gradient buckets were pre-allocated before "
+                        "state_dict load; resume legacy v1 checkpoints on a single GPU "
+                        "or retrain with --fresh.",
+                        UserWarning,
+                        stacklevel=2,
+                    )
+                self.log_dt.data = torch.empty_like(
+                    legacy_log_dt,
+                    device=self.log_dt.device,
+                    dtype=self.log_dt.dtype,
                 )
-        else:
-            self._legacy_v1 = False
+                if (
+                    self.log_dt.grad is not None
+                    and self.log_dt.grad.shape != self.log_dt.shape
+                ):
+                    self.log_dt.grad = None
+        elif explicit_v2:
             v2_log_dt = state_dict.get(log_dt_key)
             if (
                 v2_log_dt is not None
                 and v2_log_dt.shape != self.log_dt.shape
                 and v2_log_dt.shape == (self.d_model, 1)
             ):
-                self.log_dt = nn.Parameter(
-                    torch.empty_like(
-                        v2_log_dt,
-                        device=self.log_dt.device,
-                        dtype=self.log_dt.dtype,
-                    ),
-                    requires_grad=self.log_dt.requires_grad,
+                self.log_dt.data = torch.empty_like(
+                    v2_log_dt,
+                    device=self.log_dt.device,
+                    dtype=self.log_dt.dtype,
                 )
+                if (
+                    self.log_dt.grad is not None
+                    and self.log_dt.grad.shape != self.log_dt.shape
+                ):
+                    self.log_dt.grad = None
+
+        err_before = len(error_msgs)
         super()._load_from_state_dict(
             state_dict,
             prefix,
@@ -177,6 +199,16 @@ class S4DKernel(nn.Module):
             unexpected_keys,
             error_msgs,
         )
+        if len(error_msgs) == err_before:
+            if inferred_legacy_v1:
+                self._legacy_v1 = True
+                self.s4d_version.fill_(1)
+                if ver_key in missing_keys:
+                    missing_keys.remove(ver_key)
+            elif explicit_legacy_v1:
+                self._legacy_v1 = True
+            elif explicit_v2:
+                self._legacy_v1 = False
 
     # Maximum chunk size along L for kernel computation.
     # Limits peak intermediate memory to chunk_size * d_model * d_state * ~4 tensors.
@@ -197,7 +229,8 @@ class S4DKernel(nn.Module):
         mag_t = (t * dA_real).exp()  # (chunk_len, d_model, d_state)
         cos_t = (t * dA_imag).cos()
         sin_t = (t * dA_imag).sin()
-        # kernel_t = Re(C * exp(A)^t * B) — B=1 for S4D-Lin
+        # kernel_t = Re(sum_n C_eff_n * exp(dt * A_n)^t), where C_eff folds
+        # ZOH B_bar in v2 (or uses raw C with B=1 for legacy v1 checkpoints).
         return (mag_t * (C_r * cos_t - C_i * sin_t)).sum(dim=-1)
 
     def forward(self, L: int, *, dtype: torch.dtype = torch.float32) -> torch.Tensor:
@@ -420,7 +453,7 @@ class S4DBase(BaseModel):
             expand: FFN expansion factor (default: 2)
             dropout_rate: Dropout rate (default: 0.1)
         """
-        super().__init__(in_shape, out_size, in_channels=kwargs.get("in_channels"))
+        super().__init__(in_shape, out_size, **kwargs)
 
         if len(self.in_shape) != 1:
             raise ValueError(

@@ -69,8 +69,11 @@ class TemplateModel(BaseModel):
         dropout_rate: float = 0.1,
         **kwargs,  # Accept extra kwargs for flexibility
     ):
+        if "dropout" in kwargs:
+            dropout_rate = kwargs.pop("dropout")
+
         # REQUIRED: Call parent __init__ with in_shape and out_size
-        super().__init__(in_shape, out_size, in_channels=kwargs.get("in_channels"))
+        super().__init__(in_shape, out_size, **kwargs)
 
         if len(self.in_shape) != 2:
             raise ValueError(
@@ -90,8 +93,6 @@ class TemplateModel(BaseModel):
             )
         hidden_dim = int(hidden_dim)
 
-        if "dropout" in kwargs:
-            dropout_rate = kwargs.pop("dropout")
         dropout_rate = validate_dropout_rate(dropout_rate)
 
         # Store hyperparameters as attributes (optional but recommended)

@@ -263,7 +263,7 @@ class UniRepLKNetBase(BaseModel):
         dropout_rate: float = 0.3,
         **kwargs,
     ):
-        super().__init__(in_shape, out_size, in_channels=kwargs.get("in_channels"))
+        super().__init__(in_shape, out_size, **kwargs)
 
         drop_path_rate = validate_drop_path_rate(drop_path_rate)
         dropout_rate = validate_dropout_rate(dropout_rate)

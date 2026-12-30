@@ -676,3 +676,190 @@ def test_singleton_safe_bn_track_running_stats_false_does_not_force_eval_stats()
     assert torch.isfinite(bn(torch.randn(1, 4, 2, 2))).all()
     with pytest.raises(ValueError, match="Expected more than 1 value per channel"):
         bn(torch.randn(1, 4, 1, 1))
+
+
+def test_s4d_legacy_v1_resume_preserves_parameter_identity_and_ddp_warning(monkeypatch):
+    """Legacy v1 S4D resume must resize log_dt in-place so optimizers stay bound."""
+    from wavedl.models.s4d import S4DSmall
+
+    torch.manual_seed(0)
+    model = S4DSmall(in_shape=(64,), out_size=3, d_model=16, n_layers=2, d_state=8)
+    optimizer = torch.optim.AdamW(model.get_optimizer_groups(1e-2))
+    orig_ids = [id(layer.kernel.log_dt) for layer in model.layers]
+    v2_sd = {k: v.clone() for k, v in model.state_dict().items()}
+
+    legacy_v1_sd = {}
+    for k, v in v2_sd.items():
+        if k.endswith("s4d_version"):
+            continue
+        if k.endswith("log_dt"):
+            legacy_v1_sd[k] = v.expand(model.d_model, model.d_state).clone()
+        else:
+            legacy_v1_sd[k] = v.clone()
+
+    model.load_state_dict(legacy_v1_sd, strict=True)
+    assert [id(layer.kernel.log_dt) for layer in model.layers] == orig_ids
+    for layer in model.layers:
+        assert layer.kernel._legacy_v1 is True
+        assert int(layer.kernel.s4d_version.item()) == 1
+        assert layer.kernel.log_dt.shape == (model.d_model, model.d_state)
+
+    before = [layer.kernel.log_dt.detach().clone() for layer in model.layers]
+    for _ in range(2):
+        out = model(torch.randn(2, 1, 64))
+        out.square().mean().backward()
+        assert all(layer.kernel.log_dt.grad is not None for layer in model.layers)
+        optimizer.step()
+        optimizer.zero_grad(set_to_none=True)
+        assert all(layer.kernel.log_dt.grad is None for layer in model.layers)
+
+    for prev, layer in zip(before, model.layers):
+        assert not torch.equal(layer.kernel.log_dt.detach(), prev)
+
+    # Reloading a v2 state_dict restores (d_model, 1) while still keeping identity
+    model.load_state_dict(v2_sd, strict=True)
+    assert [id(layer.kernel.log_dt) for layer in model.layers] == orig_ids
+    for layer in model.layers:
+        assert layer.kernel._legacy_v1 is False
+        assert int(layer.kernel.s4d_version.item()) == 2
+        assert layer.kernel.log_dt.shape == (model.d_model, 1)
+
+    # Under initialized distributed training, legacy v1 shape change must warn clearly
+    ddp_model = S4DSmall(in_shape=(64,), out_size=3, d_model=16, n_layers=2, d_state=8)
+    monkeypatch.setattr(torch.distributed, "is_available", lambda: True)
+    monkeypatch.setattr(torch.distributed, "is_initialized", lambda: True)
+    with pytest.warns(UserWarning, match="DDP"):
+        ddp_model.load_state_dict(legacy_v1_sd, strict=True)
+
+
+def test_s4d_partial_load_keeps_v2_and_does_not_mutate_state_dict():
+    """strict=False partial loads must not downgrade v2 or mutate caller state_dict."""
+    from types import MappingProxyType
+
+    from wavedl.models.s4d import S4DKernel, S4DSmall
+
+    model = S4DSmall(in_shape=(64,), out_size=3, d_model=16, n_layers=2, d_state=8)
+    model.load_state_dict({"head.4.bias": torch.zeros(3)}, strict=False)
+    for layer in model.layers:
+        assert layer.kernel._legacy_v1 is False
+        assert int(layer.kernel.s4d_version.item()) == 2
+        assert layer.kernel.log_dt.shape == (model.d_model, 1)
+
+    kern = S4DKernel(d_model=8, d_state=4)
+    raw_legacy = {
+        k: (v.expand(8, 4).clone() if k == "log_dt" else v.clone())
+        for k, v in kern.state_dict().items()
+        if k != "s4d_version"
+    }
+    readonly_sd = MappingProxyType(raw_legacy)
+    missing: list[str] = []
+    unexpected: list[str] = []
+    errors: list[str] = []
+    kern._load_from_state_dict(readonly_sd, "", {}, True, missing, unexpected, errors)
+    assert missing == []
+    assert unexpected == []
+    assert errors == []
+    assert "s4d_version" not in raw_legacy
+    assert kern._legacy_v1 is True
+    assert int(kern.s4d_version.item()) == 1
+    assert kern.log_dt.shape == (8, 4)
+
+
+@pytest.mark.parametrize(
+    "model_name", ["fastvit_t8", "fastvit_t12", "fastvit_s12", "fastvit_sa12"]
+)
+def test_fastvit_pickle_roundtrip_pre_and_post_reparameterize(model_name):
+    """All FastViT variants must pickle cleanly before and after reparameterize()."""
+    import pickle
+
+    model = build_model(model_name, in_shape=(64, 64), out_size=2, pretrained=False)
+    model.eval()
+    x = torch.randn(1, 1, 64, 64)
+
+    with torch.no_grad():
+        expected_pre = model(x)
+    restored_pre = pickle.loads(pickle.dumps(model)).eval()
+    with torch.no_grad():
+        actual_pre = restored_pre(x)
+    torch.testing.assert_close(actual_pre, expected_pre, atol=0, rtol=0)
+
+    model.reparameterize()
+    with torch.no_grad():
+        expected_post = model(x)
+    restored_post = pickle.loads(pickle.dumps(model)).eval()
+    with torch.no_grad():
+        actual_post = restored_post(x)
+    torch.testing.assert_close(actual_post, expected_post, atol=0, rtol=0)
+
+
+def test_find_and_adapt_input_convs_scopes_adapt_all_to_stem():
+    """adapt_all=True must adapt stem branches only, leaving deeper 3ch convs intact."""
+    from wavedl.models._pretrained_utils import find_and_adapt_input_convs
+
+    class ToyWithInternal3Ch(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.stem = nn.Sequential(
+                nn.Conv2d(3, 8, kernel_size=3, padding=1),
+                nn.Conv2d(3, 8, kernel_size=1),
+            )
+            self.mid = nn.Conv2d(3, 8, kernel_size=1)
+            self.stage = nn.Sequential(nn.Conv2d(3, 8, kernel_size=1))
+
+    toy = ToyWithInternal3Ch()
+    adapted = find_and_adapt_input_convs(toy, pretrained=True, adapt_all=True)
+    assert adapted == 2
+    assert toy.stem[0].in_channels == 1
+    assert toy.stem[1].in_channels == 1
+    assert toy.mid.in_channels == 3
+    assert toy.stage[0].in_channels == 3
+
+    class FlatToy(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.conv1 = nn.Conv2d(3, 8, kernel_size=3, padding=1)
+            self.mid = nn.Conv2d(3, 8, kernel_size=1)
+
+    flat = FlatToy()
+    assert find_and_adapt_input_convs(flat, pretrained=True, adapt_all=True) == 1
+    assert flat.conv1.in_channels == 1
+    assert flat.mid.in_channels == 3
+
+
+@pytest.mark.parametrize(
+    "model_name",
+    ["efficientvit_m1", "efficientvit_b1", "efficientvit_b2", "efficientvit_l2"],
+)
+def test_efficientvit_meta_device_instantiation_matches_cpu_width(model_name):
+    """EfficientViT variants must instantiate on meta device with exact head width."""
+    cpu_model = build_model(
+        model_name, in_shape=(224, 224), out_size=3, pretrained=False
+    )
+    with torch.device("meta"):
+        meta_model = build_model(
+            model_name, in_shape=(224, 224), out_size=3, pretrained=False
+        )
+    assert next(meta_model.parameters()).device.type == "meta"
+    assert meta_model.head[1].in_features == cpu_model.head[1].in_features
+
+
+def test_dropout_validators_accept_numpy_float32_and_reject_bools():
+    """Dropout / drop-path validators accept numbers.Real (e.g. np.float32) but not bools."""
+    import numpy as np
+
+    from wavedl.models.base import validate_drop_path_rate, validate_dropout_rate
+
+    for val in (np.float32(0.1), np.float64(0.1), np.int64(0)):
+        out = validate_dropout_rate(val)
+        assert isinstance(out, float)
+        assert out == pytest.approx(float(val))
+        out_dp = validate_drop_path_rate(val)
+        assert isinstance(out_dp, float)
+        assert out_dp == pytest.approx(float(val))
+
+    assert validate_drop_path_rate(np.float32(1.0)) == pytest.approx(1.0)
+    for bad in (True, False, np.bool_(True), np.float32("nan"), np.float32("inf")):
+        with pytest.raises(ValueError):
+            validate_dropout_rate(bad)
+        with pytest.raises(ValueError):
+            validate_drop_path_rate(bad)

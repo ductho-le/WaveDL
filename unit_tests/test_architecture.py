@@ -44,10 +44,6 @@ from wavedl.models.registry import (
 )
 
 
-# Mark all tests in this module as slow (run with -m slow)
-pytestmark = pytest.mark.slow
-
-
 # ==============================================================================
 # MODEL DIMENSIONALITY MAPPING
 # ==============================================================================
@@ -151,6 +147,7 @@ def get_test_config(model_name: str, dim: int | None = None) -> tuple:
 # ==============================================================================
 
 
+@pytest.mark.slow
 class TestAllModels:
     """
     Fast comprehensive tests for ALL registered models.
@@ -257,6 +254,7 @@ class TestAllModels:
 # ==============================================================================
 
 
+@pytest.mark.slow
 class TestMultiDimensionality:
     """Tests for models supporting multiple input dimensionalities."""
 
@@ -317,6 +315,7 @@ class TestMultiDimensionality:
 # ==============================================================================
 
 
+@pytest.mark.slow
 class TestBaseModelInterface:
     """Tests for BaseModel interface compliance."""
 
@@ -357,6 +356,7 @@ class TestCNNSpecific:
         assert out.shape == (1, 3)
 
 
+@pytest.mark.slow
 class TestPretrainedModels:
     """Comprehensive pretrained model tests - ALL pretrained models."""
 
@@ -394,6 +394,7 @@ class TestPretrainedModels:
         assert not torch.isnan(out).any()
 
 
+@pytest.mark.slow
 class TestFreezeBackbone:
     """Tests for freeze_backbone functionality."""
 
@@ -539,6 +540,7 @@ def test_model_kwargs_support_vector_and_custom_model_options(monkeypatch):
 # ==============================================================================
 
 
+@pytest.mark.slow
 class TestModelEdgeCases:
     """Edge case tests (reduced set for speed)."""
 

@@ -67,10 +67,6 @@ __all__ = [
 # SELECTIVE SSM CORE (Pure PyTorch Implementation)
 # =============================================================================
 
-# Maximum sequence length for stable parallel scan without chunking
-# Beyond this, the chunked implementation is used automatically
-MAX_SAFE_SEQUENCE_LENGTH = 512
-
 # Recommended maximum for this pure-PyTorch implementation
 # For longer sequences, consider using the optimized mamba-ssm package
 MAX_RECOMMENDED_SEQUENCE_LENGTH = 2048
@@ -503,7 +499,7 @@ class Mamba1DBase(BaseModel):
         chunk_size: int = 256,
         **kwargs,
     ):
-        super().__init__(in_shape, out_size, in_channels=kwargs.get("in_channels"))
+        super().__init__(in_shape, out_size, **kwargs)
 
         if len(self.in_shape) != 1:
             raise ValueError(
@@ -647,7 +643,7 @@ class VisionMambaBase(BaseModel):
         chunk_size: int = 256,
         **kwargs,
     ):
-        super().__init__(in_shape, out_size, in_channels=kwargs.get("in_channels"))
+        super().__init__(in_shape, out_size, **kwargs)
 
         if len(self.in_shape) != 2:
             raise ValueError(
@@ -752,14 +748,11 @@ class VisionMambaBase(BaseModel):
     ):
         ver_key = f"{prefix}vim_version"
         ver = state_dict.get(ver_key)
-        if ver is None:
-            # Preserve bit-exact behavior for legacy VisionMamba checkpoints
-            self._cls_at_midpoint = False
-            state_dict[ver_key] = torch.tensor(
-                1, dtype=torch.int64, device=self.vim_version.device
-            )
-        else:
-            self._cls_at_midpoint = ver.numel() == 1 and int(ver.item()) >= 2
+        has_vim_weights = (
+            f"{prefix}cls_token" in state_dict or f"{prefix}pos_embed" in state_dict
+        )
+        inferred_legacy_v1 = ver is None and has_vim_weights
+        err_before = len(error_msgs)
         super()._load_from_state_dict(
             state_dict,
             prefix,
@@ -769,6 +762,15 @@ class VisionMambaBase(BaseModel):
             unexpected_keys,
             error_msgs,
         )
+        if len(error_msgs) == err_before:
+            if inferred_legacy_v1:
+                # Preserve bit-exact behavior for legacy VisionMamba checkpoints
+                self._cls_at_midpoint = False
+                self.vim_version.fill_(1)
+                if ver_key in missing_keys:
+                    missing_keys.remove(ver_key)
+            elif ver is not None:
+                self._cls_at_midpoint = ver.numel() == 1 and int(ver.item()) >= 2
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         """

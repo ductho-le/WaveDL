@@ -176,3 +176,45 @@ class TestMambaSelectiveScan:
             for p in model.parameters()
             if p.requires_grad
         )
+
+    def test_vim_partial_load_and_readonly_state_dict(self):
+        """ViM strict=False partial loads must keep v2 and not mutate state_dict."""
+        from types import MappingProxyType
+
+        assert not hasattr(mamba, "MAX_SAFE_SEQUENCE_LENGTH")
+
+        vim = mamba.VimTiny(in_shape=(32, 32), out_size=3, d_model=16, n_layers=1)
+
+        # Failed partial load (missing scan_version) must not downgrade ViM v2 -> v1
+        with pytest.raises(RuntimeError, match="original WaveDL version"):
+            vim.load_state_dict({"head.4.bias": torch.zeros(3)}, strict=False)
+        assert vim._cls_at_midpoint is True
+        assert int(vim.vim_version.item()) == 2
+
+        # Succeeding partial load without vim_version/cls_token/pos_embed must keep v2
+        partial_sd = {
+            k: v.clone()
+            for k, v in vim.state_dict().items()
+            if k.endswith("scan_version")
+        }
+        partial_sd["head.4.bias"] = torch.zeros(3)
+        vim.load_state_dict(partial_sd, strict=False)
+        assert vim._cls_at_midpoint is True
+        assert int(vim.vim_version.item()) == 2
+
+        legacy_raw = {
+            k: v.clone() for k, v in vim.state_dict().items() if k != "vim_version"
+        }
+        readonly_sd = MappingProxyType(legacy_raw)
+        missing: list[str] = []
+        unexpected: list[str] = []
+        errors: list[str] = []
+        vim._load_from_state_dict(
+            readonly_sd, "", {}, True, missing, unexpected, errors
+        )
+        assert missing == []
+        assert unexpected == []
+        assert errors == []
+        assert "vim_version" not in legacy_raw
+        assert vim._cls_at_midpoint is False
+        assert int(vim.vim_version.item()) == 1

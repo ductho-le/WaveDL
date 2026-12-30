@@ -176,7 +176,7 @@ class DenseNetBase(BaseModel):
         dropout_rate: float = 0.1,
         **kwargs,
     ):
-        super().__init__(in_shape, out_size, in_channels=kwargs.get("in_channels"))
+        super().__init__(in_shape, out_size, **kwargs)
 
         if isinstance(block_config, (str, bytes)):
             raise ValueError(
@@ -427,7 +427,7 @@ class DenseNet121Pretrained(BaseModel):
         freeze_backbone: bool = False,
         **kwargs,
     ):
-        super().__init__(in_shape, out_size, in_channels=kwargs.get("in_channels"))
+        super().__init__(in_shape, out_size, **kwargs)
 
         if not DENSENET_PRETRAINED_AVAILABLE:
             raise ImportError(

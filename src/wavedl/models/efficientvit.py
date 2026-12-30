@@ -81,7 +81,7 @@ class EfficientViTBase(BaseModel):
         dropout_rate: float = 0.3,
         **kwargs,
     ):
-        super().__init__(in_shape, out_size, in_channels=kwargs.get("in_channels"))
+        super().__init__(in_shape, out_size, **kwargs)
 
         if len(self.in_shape) != 2:
             raise ValueError(
@@ -137,16 +137,53 @@ class EfficientViTBase(BaseModel):
         # Adapt input channels (3 -> 1) and protect singleton spatial BN before probing
         self._adapt_input_channels()
         make_batchnorm_singleton_safe(self.backbone)
-        probe_shape = (
-            self._target_size if self._target_size is not None else self.in_shape
-        )
-        in_features = infer_backbone_features(self.backbone, probe_shape, in_channels=1)
+        first_param = next(self.backbone.parameters(), None)
+        if first_param is not None and first_param.device.type == "meta":
+            in_features = self._infer_meta_features()
+        else:
+            probe_shape = (
+                self._target_size if self._target_size is not None else self.in_shape
+            )
+            in_features = infer_backbone_features(
+                self.backbone, probe_shape, in_channels=1
+            )
 
         # Regression head
         self.head = build_regression_head(in_features, out_size, dropout_rate)
 
         if freeze_backbone:
             self._freeze_backbone()
+
+    def _infer_meta_features(self) -> int:
+        """Infer backbone output width without running forward on meta tensors.
+
+        MIT EfficientViT calls ``torch.autocast(device_type=...)`` inside
+        attention (which fails on ``meta`` tensors) and projects features inside
+        ``self.backbone.head`` when ``num_classes=0``.
+        """
+        head_hidden = getattr(self.backbone, "head_hidden_size", None)
+        if isinstance(head_hidden, int) and not isinstance(head_hidden, bool):
+            return head_hidden
+
+        head = getattr(self.backbone, "head", None)
+        if isinstance(head, torch.nn.Module):
+            last_width: int | None = None
+            for module in head.modules():
+                if isinstance(module, torch.nn.Linear):
+                    last_width = int(module.out_features)
+                elif isinstance(module, torch.nn.Conv2d):
+                    last_width = int(module.out_channels)
+            if last_width is not None:
+                return last_width
+
+        num_features = getattr(self.backbone, "num_features", None)
+        if isinstance(num_features, int) and not isinstance(num_features, bool):
+            return num_features
+
+        raise RuntimeError(
+            f"Could not infer meta-device feature width for EfficientViT model "
+            f"'{self.model_name}'."
+        )
 
     def _adapt_input_channels(self):
         """Adapt first conv layer for single-channel input."""

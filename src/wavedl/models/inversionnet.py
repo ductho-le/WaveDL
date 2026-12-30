@@ -290,7 +290,7 @@ class _InversionNetBase(BaseModel):
         output_activation: str | None = None,
         **kwargs: Any,
     ) -> None:
-        super().__init__(in_shape, out_size, in_channels=in_channels)
+        super().__init__(in_shape, out_size, in_channels=in_channels, **kwargs)
         if len(self.in_shape) != 2:
             raise ValueError(
                 f"{self.__class__.__name__} requires 2D input (H, W), "

@@ -168,7 +168,7 @@ class WaveNetBase(BaseModel):
             kernel_size: Convolution kernel size (default: 3)
             dropout_rate: Dropout rate (default: 0.1)
         """
-        super().__init__(in_shape, out_size, in_channels=kwargs.get("in_channels"))
+        super().__init__(in_shape, out_size, **kwargs)
 
         if len(self.in_shape) != 1:
             raise ValueError(

@@ -303,7 +303,7 @@ class ViTBase(BaseModel):
         pad_if_needed: bool = False,
         **kwargs,
     ):
-        super().__init__(in_shape, out_size, in_channels=kwargs.get("in_channels"))
+        super().__init__(in_shape, out_size, **kwargs)
 
         for param_name, param_val in (
             ("patch_size", patch_size),

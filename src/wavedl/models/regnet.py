@@ -117,7 +117,7 @@ class RegNetBase(BaseModel):
             freeze_backbone: Freeze backbone for fine-tuning (default: False)
             regression_hidden: Hidden units in regression head (default: 256)
         """
-        super().__init__(in_shape, out_size, in_channels=kwargs.get("in_channels"))
+        super().__init__(in_shape, out_size, **kwargs)
 
         if not REGNET_AVAILABLE:
             raise ImportError(

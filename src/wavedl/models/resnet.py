@@ -201,7 +201,7 @@ class ResNetBase(BaseModel):
         dropout_rate: float = 0.1,
         **kwargs,
     ):
-        super().__init__(in_shape, out_size, in_channels=kwargs.get("in_channels"))
+        super().__init__(in_shape, out_size, **kwargs)
 
         if isinstance(layers, (str, bytes)):
             raise ValueError(
@@ -377,12 +377,12 @@ class ResNet18(ResNetBase):
     }
 
     def __init__(self, in_shape: SpatialShape, out_size: int, **kwargs):
-        params = {
-            **copy.deepcopy(self._variant_defaults),
-            **kwargs,
-            "block": BasicBlock,
-        }
-        super().__init__(in_shape=in_shape, out_size=out_size, **params)
+        super().__init__(
+            in_shape=in_shape,
+            out_size=out_size,
+            block=BasicBlock,
+            **{**copy.deepcopy(self._variant_defaults), **kwargs},
+        )
 
     def __repr__(self) -> str:
         return (
@@ -409,12 +409,12 @@ class ResNet34(ResNetBase):
     }
 
     def __init__(self, in_shape: SpatialShape, out_size: int, **kwargs):
-        params = {
-            **copy.deepcopy(self._variant_defaults),
-            **kwargs,
-            "block": BasicBlock,
-        }
-        super().__init__(in_shape=in_shape, out_size=out_size, **params)
+        super().__init__(
+            in_shape=in_shape,
+            out_size=out_size,
+            block=BasicBlock,
+            **{**copy.deepcopy(self._variant_defaults), **kwargs},
+        )
 
     def __repr__(self) -> str:
         return (
@@ -441,12 +441,12 @@ class ResNet50(ResNetBase):
     }
 
     def __init__(self, in_shape: SpatialShape, out_size: int, **kwargs):
-        params = {
-            **copy.deepcopy(self._variant_defaults),
-            **kwargs,
-            "block": Bottleneck,
-        }
-        super().__init__(in_shape=in_shape, out_size=out_size, **params)
+        super().__init__(
+            in_shape=in_shape,
+            out_size=out_size,
+            block=Bottleneck,
+            **{**copy.deepcopy(self._variant_defaults), **kwargs},
+        )
 
     def __repr__(self) -> str:
         return (
@@ -494,7 +494,7 @@ class PretrainedResNetBase(BaseModel):
         freeze_backbone: bool = False,
         **kwargs,
     ):
-        super().__init__(in_shape, out_size, in_channels=kwargs.get("in_channels"))
+        super().__init__(in_shape, out_size, **kwargs)
 
         if not TORCHVISION_AVAILABLE:
             raise ImportError(

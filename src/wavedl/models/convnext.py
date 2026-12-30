@@ -163,7 +163,7 @@ class ConvNeXtBase(BaseModel):
         drop_path_rate: float | None = None,
         **kwargs,
     ):
-        super().__init__(in_shape, out_size, in_channels=kwargs.get("in_channels"))
+        super().__init__(in_shape, out_size, **kwargs)
 
         dropout_rate = validate_dropout_rate(dropout_rate)
         if drop_path_rate is not None:
@@ -451,7 +451,7 @@ class ConvNeXtTinyPretrained(BaseModel):
         freeze_backbone: bool = False,
         **kwargs,
     ):
-        super().__init__(in_shape, out_size, in_channels=kwargs.get("in_channels"))
+        super().__init__(in_shape, out_size, **kwargs)
 
         if not CONVNEXT_PRETRAINED_AVAILABLE:
             raise ImportError(
