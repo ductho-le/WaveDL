@@ -298,7 +298,7 @@ class TestConstraintHardeningRegressions:
         assert p_tiny.grad is not None and torch.isfinite(p_tiny.grad).all()
 
     def test_clamp_requires_bound_and_empty_subscript_rejected(self):
-        with pytest.raises(ValueError, match="min.*max"):
+        with pytest.raises(ValueError, match=r"min.*max"):
             ExpressionConstraint("clamp(y0)")
         with pytest.raises(ValueError, match="empty"):
             ExpressionConstraint("x[()]")

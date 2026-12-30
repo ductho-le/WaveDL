@@ -1245,7 +1245,7 @@ class TestLeakageDetection:
         y = np.zeros((4, 2), dtype=np.float32)
 
         ds = CVDataset(mats, y, expected_spatial_ndim=2)
-        xb, yb = next(iter(DataLoader(ds, batch_size=4, shuffle=False)))
+        xb, _yb = next(iter(DataLoader(ds, batch_size=4, shuffle=False)))
         assert xb.dtype == torch.uint8
         assert xb.shape == (4, 1, 16, 16)
         assert int(xb[1].sum()) == 0 and int(xb[3].sum()) == 0
