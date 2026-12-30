@@ -5,6 +5,18 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.0.2] - 2026-12-30
+
+### Security
+
+- **WaveDL Studio `--restrict-workspace` hardening**: Validate every raw and nested YAML alias entry (blocking alias-shadowing bypasses such as `import_modules: []` paired with `import: /outside/file.py`), enforce workspace confinement in `POST /api/config`, serialize on-disk config validation with `TRAINER._start_lock` to close TOCTOU windows, and fail closed in stdlib-only YAML mode on root flow mappings, unsupported YAML directives/anchors, non-JSON double-quoted escapes, and UTF-8 BOM differentials
+
+### Fixed
+
+- **DDP fault tolerance & Windows/POSIX process lifecycle**: Synchronize any-rank exceptions inside `accelerator.save_state()` via `_sync_ddp_error()` and guard remaining rank-0 setup, CSV, and completion-flag I/O so peer ranks never hang at barriers; launch single-GPU runs directly via `python -m wavedl.train` without the `accelerate.commands.launch` middleman, add Win32 Job Object (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) teardown and Windows post-leader orphan reaping in WaveDL Studio and `wavedl-train`, defer `SIGTERM`/`SIGHUP` handler restoration until after `TRAINER.stop()`, and lower FP16 partial-window `GradScaler` backoff floor to `1e-4`
+- **Models & checkpoints**: Resize `S4DKernel.log_dt.data` in-place on legacy v1 checkpoint loads to preserve optimizer `Parameter` identity with atomic rollback on failed `load_state_dict()`; make dynamically wrapped `SingletonSafeBatchNormAct2d` picklable across all `fastvit_*` variants before and after `reparameterize()`; guard `strict=False` partial loads against silent v2-to-v1 downgrades and stop in-place `state_dict` mutation in `s4d.py` and `mamba.py`; enforce strict unknown-`**kwargs` rejection in direct model constructors (`BaseModel.__init__`) and `ResNet18/34/50` `block` argument handling; scope `find_and_adapt_input_convs(..., adapt_all=True)` to the matched stem prefix; support `torch.device("meta")` instantiation on `efficientvit_b1`/`b2`/`l2`; accept `numbers.Real` (`np.float32`) in dropout validators
+- **Cross-validation, utilities & GUI**: Skip stale/mismatched peer `fold_results.json` under `WAVEDL_CV_FOLD` with `--fresh`, include `epochs` and optimizer/scheduler hyperparameters in CV `run_fingerprint`, add a finite `grad_norm` guard to `train_fold`'s non-GradScaler (`bf16`/`no`) path, and report true `last_saved_epoch` on mid-epoch `SIGUSR1`; make `_safe_pow()` branchless (eliminating per-step host syncs and `torch.compile` graph breaks); fix `ManifestTargets.materialize()` on `max_samples=0` and `plot_qq` variance floors for tiny SI targets; reset sticky `pretrained: true` when switching to non-pretrained models in WaveDL Studio, handle HTTP `403` re-auth in `verifyDataPath()`, strip inherited MPI environment variables in `tools/check_distributed.py`, and achieve 0 `mypy src/wavedl` errors on both Windows and Linux
+
 ## [2.0.1] - 2026-12-30
 
 ### Added
@@ -565,7 +577,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Example configurations and training scripts
 - MIT License and citation file
 
-[Unreleased]: https://github.com/ductho-le/WaveDL/compare/v2.0.1...HEAD
+[Unreleased]: https://github.com/ductho-le/WaveDL/compare/v2.0.2...HEAD
+[2.0.2]: https://github.com/ductho-le/WaveDL/compare/v2.0.1...v2.0.2
 [2.0.1]: https://github.com/ductho-le/WaveDL/compare/v2.0.0...v2.0.1
 [2.0.0]: https://github.com/ductho-le/WaveDL/compare/v1.9.0...v2.0.0
 [1.9.0]: https://github.com/ductho-le/WaveDL/compare/v1.8.1...v1.9.0
