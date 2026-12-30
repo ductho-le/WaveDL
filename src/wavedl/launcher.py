@@ -63,17 +63,17 @@ class _WindowsJobObject:
             import ctypes.wintypes as wt
 
             class _IoCounters(ctypes.Structure):
-                _fields_ = [
+                _fields_ = (
                     ("ReadOperationCount", ctypes.c_uint64),
                     ("WriteOperationCount", ctypes.c_uint64),
                     ("OtherOperationCount", ctypes.c_uint64),
                     ("ReadTransferCount", ctypes.c_uint64),
                     ("WriteTransferCount", ctypes.c_uint64),
                     ("OtherTransferCount", ctypes.c_uint64),
-                ]
+                )
 
             class _BasicLimitInfo(ctypes.Structure):
-                _fields_ = [
+                _fields_ = (
                     ("PerProcessUserTimeLimit", ctypes.c_int64),
                     ("PerJobUserTimeLimit", ctypes.c_int64),
                     ("LimitFlags", wt.DWORD),
@@ -83,17 +83,17 @@ class _WindowsJobObject:
                     ("Affinity", ctypes.c_size_t),
                     ("PriorityClass", wt.DWORD),
                     ("SchedulingClass", wt.DWORD),
-                ]
+                )
 
             class _ExtendedLimitInfo(ctypes.Structure):
-                _fields_ = [
+                _fields_ = (
                     ("BasicLimitInformation", _BasicLimitInfo),
                     ("IoInfo", _IoCounters),
                     ("ProcessMemoryLimit", ctypes.c_size_t),
                     ("JobMemoryLimit", ctypes.c_size_t),
                     ("PeakProcessMemoryUsed", ctypes.c_size_t),
                     ("PeakJobMemoryUsed", ctypes.c_size_t),
-                ]
+                )
 
             k32 = ctypes.WinDLL("kernel32", use_last_error=True)
             k32.CreateJobObjectW.argtypes = [wt.LPVOID, wt.LPCWSTR]
