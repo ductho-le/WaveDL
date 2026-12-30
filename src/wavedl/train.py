@@ -1805,6 +1805,12 @@ def train_single_trial(
 # MAIN TRAINING FUNCTION
 # ==============================================================================
 def main():
+    for _stream in (sys.stdout, sys.stderr):
+        _reconfigure = getattr(_stream, "reconfigure", None)
+        if callable(_reconfigure):
+            with contextlib.suppress(Exception):
+                _reconfigure(errors="replace")
+
     args, parser = parse_args()
 
     # Track whether --scheduler_factor was explicitly supplied via CLI or config.
@@ -2937,24 +2943,11 @@ def _run_training(args, accelerator):
     # ==========================================================================
     # TRAINING LOOP
     # ==========================================================================
-    # Dynamic console header
-    if accelerator.is_main_process:
-        base_cols = ["Ep", "TrnLoss", "ValLoss", "R2", "PCC", "GradN", "LR", "MAE_Avg"]
-        param_cols = [f"MAE_P{i}" for i in range(out_dim)]
-        header = "{:<4} | {:<8} | {:<8} | {:<6} | {:<6} | {:<6} | {:<8} | {:<8}".format(
-            *base_cols
-        )
-        header += " | " + " | ".join([f"{c:<8}" for c in param_cols])
-        logger.info("=" * len(header))
-        logger.info(header)
-        logger.info("=" * len(header))
-
-    # Initialize epoch before try block so the interrupt handler always has
-    # a valid value, even if KeyboardInterrupt/SIGTERM fires before the loop starts.
+    # Initialize epoch and install stop-signal handlers BEFORE logging the
+    # console header so Windows CTRL_BREAK_EVENT / HPC SIGTERM arriving right
+    # after the header appears always routes into emergency checkpointing.
     epoch = start_epoch
 
-    # Handle HPC preemption (SIGTERM) and Windows CTRL_BREAK (SIGBREAK) via the
-    # same graceful emergency-checkpoint path.
     def _handle_stop_signal(signum, _frame):
         raise KeyboardInterrupt(f"Received signal {signum}")
 
@@ -2969,6 +2962,29 @@ def _run_training(args, accelerator):
     )
 
     try:
+        # Dynamic console header
+        if accelerator.is_main_process:
+            base_cols = [
+                "Ep",
+                "TrnLoss",
+                "ValLoss",
+                "R2",
+                "PCC",
+                "GradN",
+                "LR",
+                "MAE_Avg",
+            ]
+            param_cols = [f"MAE_P{i}" for i in range(out_dim)]
+            header = (
+                "{:<4} | {:<8} | {:<8} | {:<6} | {:<6} | {:<6} | {:<8} | {:<8}".format(
+                    *base_cols
+                )
+            )
+            header += " | " + " | ".join([f"{c:<8}" for c in param_cols])
+            logger.info("=" * len(header))
+            logger.info(header)
+            logger.info("=" * len(header))
+
         if training_already_complete:
             return
 

@@ -1824,6 +1824,8 @@ class TestLauncherProcessLifecycle:
         out_dir = tmp_path / "run"
 
         env = os.environ.copy()
+        env.pop("PYTHONUTF8", None)
+        env.pop("PYTHONIOENCODING", None)
         env["ACCELERATE_USE_CPU"] = "true"
         env["PYTHONUNBUFFERED"] = "1"
         src_root = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "src"))
@@ -1870,14 +1872,14 @@ class TestLauncherProcessLifecycle:
         try:
             assert proc.stdout is not None
             started = False
-            deadline = time.monotonic() + 30.0
+            deadline = time.monotonic() + 60.0
             output_lines: list[str] = []
             while time.monotonic() < deadline:
                 line = proc.stdout.readline()
                 if not line:
                     break
                 output_lines.append(line)
-                if "1    |" in line or "Ep   |" in line:
+                if "1    |" in line:
                     started = True
                     break
             assert started, f"Training did not start:\n{''.join(output_lines)}"

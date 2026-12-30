@@ -45,6 +45,7 @@ import inspect  # noqa: E402
 import json  # noqa: E402
 import logging  # noqa: E402
 import shutil  # noqa: E402
+import sys  # noqa: E402
 from collections.abc import Sized  # noqa: E402
 from contextlib import ExitStack, contextmanager, suppress  # noqa: E402
 from pathlib import Path  # noqa: E402
@@ -1878,6 +1879,12 @@ def plot_results(
 # MAIN
 # ==============================================================================
 def main():
+    for _stream in (sys.stdout, sys.stderr):
+        _reconfigure = getattr(_stream, "reconfigure", None)
+        if callable(_reconfigure):
+            with suppress(Exception):
+                _reconfigure(errors="replace")
+
     args = parse_args()
     configure_tf32(args)
     from wavedl.models import import_model_modules

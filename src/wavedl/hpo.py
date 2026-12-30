@@ -36,6 +36,7 @@ Author: Ductho Le (ductho.le@outlook.com)
 """
 
 import argparse
+import contextlib
 import json
 import math
 import os
@@ -770,6 +771,12 @@ def create_objective(args):
 
 
 def main():
+    for _stream in (sys.stdout, sys.stderr):
+        _reconfigure = getattr(_stream, "reconfigure", None)
+        if callable(_reconfigure):
+            with contextlib.suppress(Exception):
+                _reconfigure(errors="replace")
+
     parser = argparse.ArgumentParser(
         description="WaveDL Hyperparameter Optimization with Optuna",
         formatter_class=argparse.RawDescriptionHelpFormatter,

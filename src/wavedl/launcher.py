@@ -31,6 +31,7 @@ Author: Ductho Le (ductho.le@outlook.com)
 from __future__ import annotations
 
 import argparse
+import contextlib
 import os
 import shutil
 import signal
@@ -555,6 +556,12 @@ def print_summary(
 
 def main() -> int:
     """Main entry point for wavedl-train command."""
+    for _stream in (sys.stdout, sys.stderr):
+        _reconfigure = getattr(_stream, "reconfigure", None)
+        if callable(_reconfigure):
+            with contextlib.suppress(Exception):
+                _reconfigure(errors="replace")
+
     # Fast path for utility flags (avoid accelerate launch overhead)
     exit_code = handle_fast_path_args()
     if exit_code is not None:
